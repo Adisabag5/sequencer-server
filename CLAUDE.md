@@ -17,7 +17,10 @@ you need from the map below. Do not scan `src/` or run `find`. Never read
 |---|---|
 | `DEPLOY.md` | For a deployment or ops task. The runbook: commands, not reasoning. |
 | `LEARNING-PLAN.md` | When planning what to build next. |
-| `claude-docs/` | **Written for Adi, not for task work.** Why the deployment is shaped the way it is, what went wrong, what is outstanding — mirroring `visual-sequencer/claude-docs/`. Every rule that affects code is already in *this* file, so do not read these to answer a coding question. Open one only if Adi names it, or asks why something is the way it is. `00-documentation-system.md` explains the convention. |
+
+The long-form record of *why* the deployment and the design are shaped the way they are
+lives outside the repository, in a document Adi maintains by hand. Nothing in this project
+depends on it, and no task needs it: every rule that affects code is in this file.
 
 ## Stack
 
@@ -357,7 +360,8 @@ The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updat
 `PATCH /beats/:id`, so changing a `/beats` shape breaks a running client.
 
 Deployed to a Hostinger VPS as Traefik + app + MySQL under Compose, with nightly verified
-database backups. `DEPLOY.md` is the runbook; `claude-docs/` records why, for Adi. Deliberately **one app replica** — `migrationsRun` at boot and in-memory rate-limit
+database backups. `DEPLOY.md` is the runbook. Deliberately **one app replica** —
+`migrationsRun` at boot and in-memory rate-limit
 counters both assume a single instance.
 
 Not done, and the obvious next steps: API **versioning** and Swagger; automated deploys.
