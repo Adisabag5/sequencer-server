@@ -1,0 +1,7 @@
+{
+  "_comment": "Contract for the publishing step. See 00-documentation-system.md. Nothing has been published yet, so every field is null. 'files' maps a doc id to the content hash it was last published from, so a publish can update only what changed.",
+  "artifact": null,
+  "builtFromCommit": null,
+  "builtAt": null,
+  "files": {}
+}
