@@ -371,6 +371,28 @@ Not done, and the obvious next steps: API **versioning** and Swagger; automated 
 `lint:check`, not `lint` — `--fix` would rewrite violations in the runner and go green on
 unformatted code.
 
+## How work arrives
+
+Issues are the task queue. **Adi decides what the tasks are** — don't file issues from your
+own reading of what could be done. Noticing something worth doing is worth a sentence; it is
+not a licence to add it to the queue.
+
+```
+Adi opens an issue  →  branch <type>/<issue-number>-<slug>  →  PR with "Closes #<n>"
+```
+
+- Labels that mean something: `ready` (specified, pick it up), `needs-spec` (not workable
+  yet), `blocked` (waiting on Adi). No status labels — open/closed already says that.
+- `main` is protected: a PR is required and CI (`check`) must pass. Review threads must be
+  resolved before merge. No approval is required, because GitHub forbids approving your own
+  PR and Adi is the only human here.
+- **Never merge a PR.** Opening it and getting CI green is where the work stops.
+- Done means: both suites pass, `lint:check` and `typecheck` pass, the issue's acceptance
+  checks are each demonstrably met, this file is updated if the structure changed, and the
+  PR says what was actually run rather than "tested locally".
+- Only work that ends in a PR belongs in the queue. Ops chores — checking something in
+  production, a restore drill, an uptime monitor — are Adi's, and live in the handbook.
+
 ## Working agreement
 
 - Explain Nest concepts briefly when introducing them — this is a learning repo.
