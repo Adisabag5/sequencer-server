@@ -25,7 +25,8 @@ depends on it, and no task needs it: every rule that affects code is in this fil
 ## Stack
 
 Node 24 LTS (`.nvmrc`) · TypeScript 5.7 (ESM `nodenext`, `strictNullChecks` on, `noImplicitAny` off)
-NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `bcrypt` · `class-transformer` +
+NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger` 11 · `bcrypt`
+· `class-transformer` +
 `class-validator` · `@nestjs/jwt` + `@nestjs/passport` + `passport-jwt` · Jest + Supertest
 · pnpm 10.33 (pinned via `packageManager`)
 
@@ -60,7 +61,8 @@ does not already give are annotated.
 
 ```
 src/
-  main.ts                  bootstrap order: /api prefix, ValidationPipe, serializer, static client
+  main.ts                  bootstrap order: /api prefix, ValidationPipe, serializer, filter,
+                           Swagger, static client
   app.module.ts            ConfigModule(validated) + TypeOrmModule.forRootAsync + feature modules
   app.controller.ts        GET / (@Public)
   health/                  GET /api/health — public, and a real DB round trip
@@ -72,10 +74,13 @@ src/
     throttle.ts            the default budget and the strict auth one
     payload.ts             the beat data cap and the JSON body limit, which must agree
     cors.ts                loopback only when NODE_ENV is development or test
+    swagger.ts             DOCS_PATH + the Bearer/cookie schemes; dev and test only
   common/
     pagination.ts          paginate() + buildMeta(); the Paginated<T> shape
     filters/all-exceptions.filter.ts   one error shape; hides non-HTTP errors, logs 5xx
     dto/pagination-query.dto.ts        ?page= &limit=
+    dto/page-meta.dto.ts               the documented `meta`; implements PageMeta
+    decorators/api-paginated-response.decorator.ts   documents {items, meta}
   scripts/set-role.ts      promote/demote out of band; app context, no HTTP listener
   auth/                    module, controller, service, dto/, entities/, plus:
     cookies.ts             REFRESH_COOKIE name + httpOnly/SameSite/Path options
@@ -104,6 +109,7 @@ ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron
 |---|---|---|---|
 | GET | `/api` | AppController.getHello | `@Public()` |
 | GET | `/api/health` | HealthController.check | `@Public()`; `{status, uptimeSeconds, database}` |
+| GET | `/api/docs` | Swagger UI | **not a Nest route**; development and test only |
 | POST | `/api/auth/signup` | AuthService.signup | `@Public()`; 201 + `{access_token, user}`; 409 on duplicate |
 | POST | `/api/auth/signin` | AuthService.signIn | `@Public()`; **200** (nothing created); 401 on bad credentials |
 | POST | `/api/auth/refresh` | AuthService.refresh | `@Public()` + `JwtRefreshGuard`; **200**; rotates the cookie |
@@ -146,6 +152,56 @@ bind-mounted from the host.
 `ClassSerializerInterceptor` in `main.ts`. Because `@Exclude()` is class metadata, services
 must return **entity instances** (`repo.create(...)` then `save(...)`), never plain object
 literals — the interceptor cannot strip fields off a plain object.
+
+## OpenAPI docs
+
+Swagger UI is at **`GET /api/docs`**, with the raw document at `/api/docs-json`. Wired up in
+`src/config/swagger.ts` and called from `main.ts` after the pipe, interceptor and filter.
+
+**Development and test only**, and it fails closed exactly the way CORS does — an explicit
+`development`/`test` check rather than "anything that isn't production", so an unrecognised
+`NODE_ENV` publishes nothing. A complete map of every endpoint and payload shape is a gift
+to anyone probing the box, and the value of having it is while building.
+
+Two things look like they should get in the way of `/api/docs`, and don't:
+
+- **The global `JwtAuthGuard` doesn't apply.** `SwaggerModule.setup` registers its routes
+  straight on the Express adapter, so they never reach Nest's router — which is where
+  guards, pipes and interceptors run. No `@Public()` is needed, and there is nowhere to put
+  one.
+- **The `CLIENT_DIST` index.html fallback doesn't swallow it**, because that middleware
+  `next()`s anything under `/api`. This is the reason `DOCS_PATH` is derived from
+  `API_PREFIX`: a docs path *outside* the prefix is served the Angular index instead, which
+  is verifiable — with `CLIENT_DIST` set, `/docs` returns `index.html` while `/api/docs`
+  returns the UI.
+
+**`@ApiProperty` is written by hand; the `@nestjs/swagger` CLI plugin is deliberately not
+enabled.** The plugin would infer most of this from the TypeScript types, but it is a
+build-time AST transform that only runs under `nest build`/`nest start`: under `ts-jest` or
+`ts-node` the same DTO produces an empty schema, so what the document says would depend on
+how the file was compiled. It also annotates `*.entity.ts` by default, which would put
+`passwordHash` into the published schema — the one thing this must not do.
+
+- `passwordHash` is kept out by **`@ApiHideProperty()`** on the entity. `@Exclude()` is
+  class-transformer and keeps it out of *responses*; the two libraries read different
+  metadata and neither implies the other.
+- Update DTOs must use `PartialType` from **`@nestjs/swagger`**, not `@nestjs/mapped-types`.
+  It inherits the same validation and transformation metadata *and* carries `@ApiProperty`
+  across. With the wrong import the class still validates correctly but documents no fields
+  at all. The direct `@nestjs/mapped-types` dependency was dropped so the wrong import is
+  not there to reach for.
+- The `{items, meta}` wrapper is documented by `ApiPaginatedResponse(Model)`
+  (`common/decorators/`). A generic is erased before a decorator runs, so
+  `@ApiOkResponse({ type: [Beat] })` would advertise a bare array — the one shape these
+  endpoints never return. `PageMetaDto implements PageMeta`, so a new field on the runtime
+  interface is a compile error rather than a silently stale document.
+- **`@nestjs/swagger` does not read class-validator metadata**, so the rules are restated in
+  the `@ApiProperty` options (`minLength`, `pattern`, `maximum`). Two places, which is the
+  cost of not running the plugin.
+
+**Try it out**: sign in, copy `access_token`, Authorize, paste. `refresh` and `signout` are
+documented under a cookie scheme instead — they are authenticated by the httpOnly cookie,
+which JavaScript cannot set, so those two cannot be driven from the page.
 
 ## Rate limiting
 
@@ -346,7 +402,8 @@ strings.
   constructor.
 - DTO filenames are kebab-case (`create-user.dto.ts`), matching the Nest CLI default.
 - Update DTOs are derived, never duplicated: `PartialType(CreateXDto)` copies the fields
-  *and* their validation metadata as optional.
+  *and* their validation metadata as optional — imported from `@nestjs/swagger`, so the
+  `@ApiProperty` metadata comes across too. See the OpenAPI section.
 - Imports inside `src/` are **relative** (`../auth/enums/roles.enum`), never `src/`-prefixed.
   `tsconfig`'s `baseUrl: "./"` makes `from 'src/...'` compile, but Jest resolves modules
   itself (`rootDir: src`, no mapper) and fails the suite with "Cannot find module".
@@ -367,7 +424,7 @@ database backups. `DEPLOY.md` is the runbook. Deliberately **one app replica** �
 `migrationsRun` at boot and in-memory rate-limit
 counters both assume a single instance.
 
-Not done, and the obvious next steps: API **versioning** and Swagger; automated deploys.
+Not done, and the obvious next steps: API **versioning**; automated deploys.
 
 **CI** (`.github/workflows/ci.yml`) runs on every PR and every push to `main`: install,
 `lint:check`, `typecheck`, both suites, `build`. No MySQL, no `.env`. It must stay

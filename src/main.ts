@@ -12,6 +12,7 @@ import { NodeEnv } from './config/env.validation';
 import { API_PREFIX } from './config/api-prefix';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { MAX_REQUEST_BODY_BYTES } from './config/payload';
+import { setupSwagger } from './config/swagger';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
@@ -57,6 +58,13 @@ async function bootstrap() {
   // building. Registered here rather than as an APP_FILTER provider so the
   // ordering next to the pipe and interceptor is visible in one read.
   app.useGlobalFilters(new AllExceptionsFilter());
+
+  // Development and test only — see config/swagger.ts for why, and for the two
+  // traps that look like they should get in the way of /api/docs and don't.
+  // Mounted before the client fallback so the docs route is registered ahead of
+  // it; the fallback would pass /api/docs through regardless, since it next()s
+  // everything under the API prefix.
+  setupSwagger(app, config.get<NodeEnv>('NODE_ENV')!);
 
   serveClientIfBuilt(app, config);
 
