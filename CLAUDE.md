@@ -250,7 +250,10 @@ derived from the email local part, sanitised, and suffixed until free.
 
 `beats`: `id` · `user_id` FK→users (CASCADE) · `collection_id` FK→collections
 (**SET NULL**, so deleting a collection unfiles its beats rather than destroying work) ·
-`title` varchar(100) · `data` **json** · timestamps.
+`title` varchar(100) · `data` **json** · timestamps. Composite index
+`(user_id, updated_at, id)` — the library query's exact filter-then-sort shape, so MySQL
+reads it backwards instead of sorting. Its `down()` recreates the single-column `user_id`
+index first, because creating the composite made InnoDB drop the one the FK was using.
 
 `data` holds Pulse's `SavedState` v2 verbatim — `{version, bpm, activeKit, tracks[]}`, from
 `visual-sequencer/src/app/state/storage.service.ts`. The frontend owns that schema, so the
