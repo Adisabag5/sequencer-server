@@ -8,6 +8,8 @@ import {
   ManyToOne,
   JoinColumn,
 } from 'typeorm';
+import { ApiProperty } from '@nestjs/swagger';
+import { BEAT_DATA_SCHEMA } from '../dto/beat-data.dto';
 import { User } from '../../user/entities/user.entity';
 import { Collection } from '../../collection/entities/collection.entity';
 
@@ -31,13 +33,17 @@ export interface BeatData {
 @Index('IDX_beats_user_id_updated_at_id', ['userId', 'updatedAt', 'id'])
 @Entity('beats')
 export class Beat {
+  @ApiProperty({ example: '1' })
   @PrimaryGeneratedColumn({ type: 'bigint' })
   id!: string;
 
+  // Relations are left undocumented on purpose: they are loaded only when a
+  // service asks for them, so a schema promising them would be lying.
   @ManyToOne(() => User, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'user_id' })
   user!: User;
 
+  @ApiProperty({ example: '1', description: 'The owner. Always the caller.' })
   @Column({ name: 'user_id', type: 'bigint' })
   userId!: string;
 
@@ -48,18 +54,28 @@ export class Beat {
   @JoinColumn({ name: 'collection_id' })
   collection!: Collection | null;
 
+  @ApiProperty({
+    example: '1',
+    nullable: true,
+    type: String,
+    description: 'null while the beat is unfiled.',
+  })
   @Column({ name: 'collection_id', type: 'bigint', nullable: true })
   collectionId!: string | null;
 
+  @ApiProperty({ minLength: 1, maxLength: 100, example: 'Midnight loop' })
   @Column({ length: 100 })
   title!: string;
 
+  @ApiProperty(BEAT_DATA_SCHEMA)
   @Column({ type: 'json' })
   data!: BeatData;
 
+  @ApiProperty()
   @CreateDateColumn({ name: 'created_at' })
   createdAt!: Date;
 
+  @ApiProperty()
   @UpdateDateColumn({ name: 'updated_at' })
   updatedAt!: Date;
 }

@@ -128,6 +128,27 @@ describe('BeatService', () => {
     expect(beat.collectionId).toBe('7');
   });
 
+  // Pins what the OpenAPI document now promises about `collectionId`: the three
+  // states are distinguishable, and null is not the same as absent.
+  it('treats a null collectionId as "unfile" and an absent one as "leave alone"', async () => {
+    const beat = await service.create(OWNER, {
+      title: 'Filed',
+      data: savedState(),
+      collectionId: '7',
+    });
+    expect(beat.collectionId).toBe('7');
+
+    const untouched = await service.update(OWNER, beat.id, {
+      title: 'Renamed',
+    });
+    expect(untouched.collectionId).toBe('7');
+
+    const unfiled = await service.update(OWNER, beat.id, {
+      collectionId: null,
+    });
+    expect(unfiled.collectionId).toBeNull();
+  });
+
   it('refuses to file a beat into someone else collection', async () => {
     await expect(
       service.create(STRANGER, {
