@@ -198,6 +198,15 @@ how the file was compiled. It also annotates `*.entity.ts` by default, which wou
 - **`@nestjs/swagger` does not read class-validator metadata**, so the rules are restated in
   the `@ApiProperty` options (`minLength`, `pattern`, `maximum`). Two places, which is the
   cost of not running the plugin.
+- **A nested object's own `required` needs a class.** `@ApiProperty`'s `required` is a
+  *boolean* — "is this property required" — so it cannot carry a JSON Schema
+  `required: ['version']`. That is why a beat's `data` points at `BeatDataDto`
+  (`beat/dto/beat-data.dto.ts`) instead of an inline object schema. It is documentation
+  only: never give it `@ValidateNested()`, or `whitelist` will strip Pulse's payload.
+- **A response schema is not a request schema.** `Profile.username` carries no `minLength`,
+  though `UpdateProfileDto.username` requires 3+: the username allocated at signup is the
+  sanitised email local part with no floor, so `a@example.com` becomes `a`. Copying the
+  request's constraint onto the response would make the document lie about existing rows.
 
 **Try it out**: sign in, copy `access_token`, Authorize, paste. `refresh` and `signout` are
 documented under a cookie scheme instead — they are authenticated by the httpOnly cookie,
@@ -413,7 +422,7 @@ strings.
 Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, real tests, and
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
 Profiles, collections and beats are in with ownership checks throughout.
-**Current totals: `pnpm test` 109 unit, `pnpm test:e2e` 21 e2e.** Neither suite needs a live
+**Current totals: `pnpm test` 110 unit, `pnpm test:e2e` 21 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with

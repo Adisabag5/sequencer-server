@@ -28,12 +28,21 @@ export class Profile {
   @Column({ name: 'user_id', type: 'bigint' })
   userId!: string;
 
+  /**
+   * No `minLength` here, unlike UpdateProfileDto: the two are not the same
+   * constraint. A username a *user* picks must be 3+ characters, but the one
+   * allocated at signup is the sanitised email local part with no floor —
+   * `a@example.com` becomes `a` — so a response schema promising 3 would be
+   * false for an account that never edited its profile. The pattern and the
+   * maximum do hold, since allocateUsername strips to [a-z0-9_] and slices.
+   */
   @ApiProperty({
-    minLength: 3,
     maxLength: 30,
     pattern: '^[a-z0-9_]+$',
     example: 'adi',
-    description: 'Unique. Allocated from the email local part at signup.',
+    description:
+      'Unique. Allocated from the email local part at signup, so it may be ' +
+      'shorter than the 3-character minimum that editing it imposes.',
   })
   @Index({ unique: true })
   @Column({ length: 30 })

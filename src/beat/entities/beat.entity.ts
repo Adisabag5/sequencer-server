@@ -8,7 +8,8 @@ import {
   ManyToOne,
   JoinColumn,
 } from 'typeorm';
-import { ApiProperty, ApiPropertyOptions } from '@nestjs/swagger';
+import { ApiProperty } from '@nestjs/swagger';
+import { BEAT_DATA_SCHEMA } from '../dto/beat-data.dto';
 import { User } from '../../user/entities/user.entity';
 import { Collection } from '../../collection/entities/collection.entity';
 
@@ -16,23 +17,6 @@ export interface BeatData {
   version: number;
   [key: string]: unknown;
 }
-
-/**
- * Documented as a free-form object, which is what it is: `data` holds Pulse's
- * SavedState verbatim and the frontend owns that schema. The server validates
- * only that `version` is a positive integer and that the payload fits under the
- * size cap — writing the rest out here would be a second, stale copy of a
- * schema this server deliberately does not own.
- */
-export const BEAT_DATA_SCHEMA: ApiPropertyOptions = {
-  type: 'object',
-  additionalProperties: true,
-  description:
-    "Pulse's SavedState, stored opaquely — {version, bpm, activeKit, tracks[]}." +
-    ' The only rules the server enforces are a positive integer `version` and' +
-    ' a payload under the size cap in config/payload.ts.',
-  example: { version: 2, bpm: 90, activeKit: 'acoustic', tracks: [] },
-};
 
 // The beats library query is `WHERE user_id = ? ORDER BY updated_at DESC, id
 // DESC` (see BeatService.findAllForUser). Column order here is what makes that
