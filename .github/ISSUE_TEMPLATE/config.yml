@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Deployment and operations
+    url: https://github.com/Adisabag5/sequencer-server/blob/main/DEPLOY.md
+    about: The runbook — deploying, restoring a backup, checking the stack. Not a task.

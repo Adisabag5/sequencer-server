@@ -1,0 +1,67 @@
+name: Task
+description: A unit of work that is specified enough to start on
+labels: ["ready"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For work that is ready to pick up. If the idea is still rough, use **Idea** instead —
+        it lands as `needs-spec` and nobody starts on it.
+
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Outcome
+      description: What is true when this is done, in terms someone using the app would notice. Not the implementation.
+      placeholder: A beat can be moved between collections from the library panel, and the move survives a reload.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance checks
+      description: |
+        How we both know it works. Be specific enough to run — a status code, a response shape, a visible result.
+        Vague checks ("works correctly") are the main reason a task comes back for a second round.
+      placeholder: |
+        - PATCH /api/beats/9 with { "collectionId": 3 } returns 200 and the updated beat
+        - The same call for someone else's beat returns 403, not 404
+        - GET /api/beats?collectionId=3 then includes it
+        - A new e2e covers the 403 case
+      value: |
+        -
+        -
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Out of scope
+      description: |
+        What not to touch. This is the field most often left blank and the one that prevents the most rework —
+        without it, adjacent code that looks improvable tends to get improved.
+      placeholder: |
+        - Don't change the pagination shape
+        - Don't touch the frontend; this is server-only
+    validations:
+      required: true
+
+  - type: textarea
+    id: decisions
+    attributes:
+      label: Already decided
+      description: Choices that are settled, so they don't get re-opened. CLAUDE.md's "do not re-litigate" list counts automatically — this is for anything beyond it.
+      placeholder: Use the existing ownership check pattern rather than a guard.
+    validations:
+      required: false
+
+  - type: textarea
+    id: where
+    attributes:
+      label: Where to look
+      description: Files or areas, if you already know. Optional — it just saves a search.
+      placeholder: src/beat/beat.service.ts, and the e2e in test/
+    validations:
+      required: false
