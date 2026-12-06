@@ -1,0 +1,162 @@
+# Build the image once, push it to GHCR, then — after Adi clicks approve — have
+# the VPS pull that exact image and restart. The box compiles nothing.
+#
+# Why that shape rather than "ssh in and git pull && up --build":
+#   - What is deployed is identifiable by digest, and the previous image is
+#     still in the registry, so a rollback is a tag change rather than a
+#     rebuild of an older commit.
+#   - A 1-vCPU VPS building a TypeScript project competes with the server it is
+#     about to replace.
+name: Deploy
+
+# Runs only after CI has gone green on main, which is what `workflow_run` is
+# for. The alternative — a `deploy` job inside ci.yml with `needs: check` —
+# would hold the CI run open for however long the approval takes, and mix "did
+# this commit pass?" with "is it live?" in one run.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+# Never cancel a deploy in flight: the half of it that has already run cannot
+# be un-run, and two deploys racing on one box is worse than waiting.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  # Hard-coded lowercase rather than ${{ github.repository }}, which would be
+  # `Adisabag5/sequencer-server` — a container registry rejects an uppercase
+  # letter in a repository name, and the error does not say why.
+  IMAGE: ghcr.io/adisabag5/sequencer-server
+
+jobs:
+  publish:
+    # `types: [completed]` fires on failure and cancellation too, so the
+    # conclusion has to be checked explicitly. Without this line a red CI run
+    # deploys.
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      # Push to GHCR with the run's own GITHUB_TOKEN. No PAT to create, rotate
+      # or leak.
+      packages: write
+
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+
+    steps:
+      # In a workflow_run context `github.sha` is the tip of the DEFAULT BRANCH,
+      # not the commit that triggered CI — they differ the moment two merges
+      # land close together, and the image would then be tagged with a SHA it
+      # was not built from. The triggering commit is on the event.
+      - id: commit
+        run: echo "sha=${{ github.event.workflow_run.head_sha }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          # Same reason: checkout defaults to the default branch here.
+          ref: ${{ steps.commit.outputs.sha }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          # Two tags on one build: `prod` is what docker-compose.yml follows,
+          # and the SHA tag is what makes a rollback possible — `prod` moves,
+          # so without it there is no name for "the one that worked".
+          tags: |
+            ${{ env.IMAGE }}:prod
+            ${{ env.IMAGE }}:${{ steps.commit.outputs.sha }}
+          # Layer cache in GitHub's own store. pnpm install is the slow layer
+          # and it only changes when the lockfile does.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+
+    # The approval gate. `migrationsRun: true` means every deploy is an
+    # unattended schema change, so this environment has a required reviewer and
+    # the job waits here until Adi clicks. The secrets live on the environment,
+    # not the repository, so nothing else in this repo can reach the box.
+    environment:
+      name: production
+      url: https://${{ vars.DEPLOY_DOMAIN }}
+
+    steps:
+      - name: Load the SSH key
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          # A pinned host key rather than StrictHostKeyChecking=no. Without it
+          # the runner accepts whatever answers on port 22, which is the one
+          # thing an SSH deploy is supposed to be sure about.
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Pull the image and restart
+        env:
+          SHA: ${{ needs.publish.outputs.sha }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          ssh -i ~/.ssh/id_deploy -o IdentitiesOnly=yes \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            "SHA=$SHA DEPLOY_PATH=$DEPLOY_PATH bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd "$DEPLOY_PATH"
+
+          # The compose file, the Traefik labels and the migrations that are
+          # about to run all live in the repo, so the checkout has to match the
+          # image being started — otherwise a deploy can start a new image
+          # against last week's compose configuration.
+          # reset --hard leaves untracked and ignored files alone, so .env
+          # survives it.
+          git fetch --quiet origin main
+          git checkout --quiet main
+          git reset --hard --quiet "$SHA"
+
+          # Plain `pull`, not `pull app`: it also re-pulls Traefik and MySQL at
+          # their pinned tags, which is a no-op nearly every time and means one
+          # command to remember.
+          docker compose pull
+          docker compose up -d
+          # Dangling layers only; tagged images stay. The registry is where
+          # rollback images come from, not this disk.
+          docker image prune -f
+          REMOTE
+
+      - name: Wait for the server to answer
+        run: |
+          url="https://${{ vars.DEPLOY_DOMAIN }}/api/health"
+
+          # The container restarts and MySQL may still be coming up, so a single
+          # curl right after `up -d` proves nothing either way. Poll, and fail
+          # the job if it never answers: a green deploy has to mean a server
+          # that works, or the badge is worse than no badge.
+          for attempt in $(seq 1 24); do
+            body=$(curl -fsS --max-time 5 "$url" || true)
+            if [ "${body:-}" != "${body#*\"status\":\"ok\"}" ]; then
+              echo "healthy after ${attempt} attempt(s): $body"
+              exit 0
+            fi
+            echo "attempt ${attempt}: not healthy yet"
+            sleep 5
+          done
+
+          echo "::error::$url never returned a healthy response. The previous"
+          echo "::error::image is still in GHCR — see DEPLOY.md, Rolling back."
+          exit 1

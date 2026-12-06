@@ -304,9 +304,20 @@ and override whatever `.env` says. `DB_HOST` is `db`, the service name: inside a
 cannot find its database.
 
 ```bash
-docker compose up -d --build
+docker compose pull                     # the app image comes from GHCR
+docker compose up -d
 docker compose logs -f app              # watch the migrations run
 curl -s https://$DOMAIN/api/health      # {"status":"ok","database":"up"}
+```
+
+The app image is **pulled, never built here** — see *Each deploy* below. If this is the
+very first `pull` on a fresh box and it fails with `denied` or `unauthorized`, the GHCR
+package is still private: either make it public (Package settings → Change visibility,
+which is consistent with the repository being public) or log in on the box with a token
+that has only `read:packages`:
+
+```bash
+echo "$GHCR_READ_TOKEN" | docker login ghcr.io -u adisabag5 --password-stdin
 ```
 
 Nothing but Traefik publishes a port, so there is no `localhost:3000` to curl any more.
@@ -322,15 +333,109 @@ the app reaches it over the Compose network.
 
 ### Each deploy
 
-```bash
-git pull
-docker compose up -d --build
+**Nothing to run.** A merge to `main` deploys itself, once you approve it:
+
+```
+merge to main  →  CI (check)  →  build + push to GHCR  →  [your approval]  →  VPS pulls
+                                                                           →  /api/health polled
 ```
 
-Compose rebuilds the image, starts the new container and stops the old one — a gap of a
-few seconds, which is the honest cost of running one instance. Pending migrations still
-run at boot (`migrationsRun: true` in production), so there is no separate migration step,
-and Traefik picks up the replacement container by itself.
+`.github/workflows/deploy.yml` does it. Three properties of that shape are the point:
+
+- **The image is built once, in CI, and the box only pulls.** A 1 vCPU VPS compiling
+  TypeScript competes with the server it is about to replace, and what ends up deployed is
+  identifiable by digest rather than by "whatever `git pull` brought".
+- **It waits for you.** The `deploy` job targets the `production` GitHub Environment, which
+  has a required reviewer, so nothing touches the box until you click. That gate is not
+  ceremony: `migrationsRun: true` means every deploy is an unattended schema change.
+- **A green deploy means a server that answers.** The last step polls
+  `https://$DOMAIN/api/health` for two minutes and fails the job if it never returns
+  `"status":"ok"`.
+
+What happens on the box, in the one SSH command the job runs:
+
+```bash
+cd "$DEPLOY_PATH"
+git fetch origin main && git checkout main && git reset --hard "$SHA"
+docker compose pull
+docker compose up -d
+docker image prune -f
+```
+
+The `git reset --hard` is there because the compose file, the Traefik labels and the
+migrations all live in the repo: the checkout has to match the image being started, or a
+deploy can run a new image against last week's compose configuration. It leaves untracked
+and ignored files alone, so `.env` survives it.
+
+Compose starts the new container and stops the old one — a gap of a few seconds, which is
+the honest cost of one instance. Pending migrations run at boot, so there is no separate
+migration step, and Traefik picks up the replacement container by itself.
+
+#### What has to exist in GitHub
+
+One Environment named **production** (Settings → Environments), with **Required
+reviewers** ticked and yourself added — without that the deploy is not gated and runs
+straight through. On that environment:
+
+| | Kind | Value |
+|---|---|---|
+| `DEPLOY_HOST` | secret | the VPS, hostname or IP |
+| `DEPLOY_USER` | secret | the deploy user, not root |
+| `DEPLOY_PATH` | secret | where this repo is cloned on the box, e.g. `/opt/pulse/sequencer-server` |
+| `DEPLOY_SSH_KEY` | secret | the **private** half of a keypair whose public half is in that user's `authorized_keys`. Its own key, not yours — this one is revocable without locking you out |
+| `DEPLOY_SSH_KNOWN_HOSTS` | secret | `ssh-keyscan -H <host>` run from a machine you trust, pasted whole |
+| `DEPLOY_DOMAIN` | **variable** | `pulse.example.com`, for the health poll. A variable, not a secret: it is on every certificate the site serves |
+
+Environment secrets rather than repository secrets, so nothing else in this repo can reach
+the box. `DEPLOY_SSH_KNOWN_HOSTS` exists instead of `StrictHostKeyChecking=no`: without a
+pinned host key the runner accepts whatever answers on port 22, which is the one thing an
+SSH deploy ought to be certain about.
+
+That key is the real cost of this shape, and it does not go away by building elsewhere:
+GitHub holds something that can reach the box. Scope it as far down as it will go — its
+own unprivileged user, a key used for nothing else, and `docker` group membership rather
+than passwordless sudo.
+
+#### Rolling back
+
+The previous image is still in the registry under its own SHA tag — that is what the SHA
+tag is for, since `prod` moves with every deploy. On the box:
+
+```bash
+IMAGE_TAG=<previous-sha> docker compose up -d
+curl -s https://$DOMAIN/api/health
+```
+
+Compose substitutes `${IMAGE_TAG:-prod}`, so this pins that one image and nothing else
+changes. Find the SHA in the deploy run, or in the repo's Packages tab.
+
+Two things it does **not** undo, and both matter more than the image:
+
+- **Migrations.** They ran at boot and they do not reverse themselves. An older image
+  against a newer schema is usually fine (TypeORM does not check) but is not guaranteed,
+  and a migration that dropped a column has taken the data with it. For a bad migration
+  the honest path is `pnpm migration:revert` against the database, then roll the image
+  back.
+- **The client.** It is a bind mount from the host written by the other repository's
+  deploy, so rolling the server back leaves the frontend where it was.
+
+To make the rollback the new normal rather than a pin, revert the commit on `main` and let
+the pipeline deploy it. Deploying is the only path that moves the `prod` tag.
+
+#### Doing it by hand
+
+Still works, and it is the fallback when GitHub Actions is down or the gate is in the way:
+
+```bash
+# On the VPS
+cd "$DEPLOY_PATH"
+git pull
+docker compose pull && docker compose up -d
+```
+
+That pulls whatever `prod` currently points at — the last image CI built, which is not
+necessarily what `git pull` just brought. To run a local build instead, add
+`build: .` back to the app service; a 1 GB box may be OOM-killed compiling it.
 
 ### Backing up the database
 
@@ -528,10 +633,10 @@ Docker Desktop, or the host's bridge IP on Linux. `localhost` will not work.
   `docker compose exec db mysql -u root -p -e "UPDATE pulse.users SET role='ADMIN' WHERE email='you@example.com';"`
 - **Building on your laptop and pushing the image.** An Apple Silicon Mac builds `arm64`;
   most VPS plans are `amd64`, and the container then refuses to start ("exec format
-  error"). Build on the VPS, which is what the commands above do, or pass
-  `--platform linux/amd64`.
-- **A 1 GB VPS.** `--build` compiles TypeScript on the server and can be OOM-killed on the
-  smallest plans. Either add swap, or build elsewhere and push the image to a registry.
+  error"). CI's runner is `amd64`, so the deploy pipeline never hits this — only a
+  hand-built push does. Pass `--platform linux/amd64` if you ever do one.
+- **A 1 GB VPS.** Compiling TypeScript on the server can be OOM-killed on the smallest
+  plans. This is why the image is built in CI and only pulled here.
 - **A changed `DB_NAME` or `DB_USER` after first boot.** The MySQL image only creates them
   on an empty volume; on an existing one it ignores those variables and the app fails to
   connect to a database nobody created.

@@ -1,7 +1,7 @@
 # Pulse on one VPS: Traefik terminates TLS, the Nest app answers under /api (and
 # serves the built client when CLIENT_DIST is set), MySQL holds the state.
 #
-#   docker compose up -d --build
+#   docker compose pull && docker compose up -d
 #
 # Only Traefik publishes a port. The app and the database are reachable on the
 # private compose network and nowhere else — which also means Docker's iptables
@@ -63,7 +63,16 @@ services:
       - letsencrypt:/letsencrypt
 
   app:
-    build: .
+    # A pulled image, not `build: .` — CI builds it once and pushes it to GHCR,
+    # and this box only ever pulls. The tag is overridable so a rollback is a
+    # tag, not a rebuild:
+    #
+    #   IMAGE_TAG=<sha> docker compose up -d
+    #
+    # `prod` moves with every deploy, which is why the SHA tag exists at all.
+    # The package must be public, or the box needs `docker login ghcr.io` with
+    # a read:packages token — see DEPLOY.md.
+    image: ghcr.io/adisabag5/sequencer-server:${IMAGE_TAG:-prod}
     restart: unless-stopped
     # Reap zombie processes in a long-running container.
     init: true
@@ -178,24 +187,11 @@ services:
     # ports:
     #   - '127.0.0.1:3306:3306'
 
-  # Automated deploys, the way the Dreams of Code video does it: Watchtower
-  # polls for a new image on a fixed tag and restarts the container. It only
-  # works on a *pulled* image, so `build: .` above would become
-  # `image: ghcr.io/adisabag5/sequencer-server:prod` with CI building it — there
-  # is nothing to watch when the box builds its own image.
-  # Two costs to accept: a second container holding the Docker socket, and
-  # migrations applying unattended on every push. The explicit alternative is a
-  # CI step that ssh's in and runs `docker compose pull && docker compose up -d`.
-  # watchtower:
-  #   image: containrrr/watchtower
-  #   restart: unless-stopped
-  #   logging: *default-logging
-  #   # 30s in the video; 300 is plenty and five times less registry traffic.
-  #   command: ['--label-enable', '--interval', '300', '--rolling-restart']
-  #   volumes:
-  #     - /var/run/docker.sock:/var/run/docker.sock
-  # ...and on the app service, add this label so Watchtower only touches it:
-  #   - 'com.centurylinklabs.watchtower.enable=true'
+  # Watchtower was considered here and not taken: it would restart the app
+  # whenever the `prod` tag moved, unattended — and since `migrationsRun: true`
+  # applies migrations at boot, that is an unattended schema change with no
+  # record of what triggered it. `.github/workflows/deploy.yml` does the same
+  # pull and restart behind an approval gate, and leaves a run log.
 
 volumes:
   db-data:
