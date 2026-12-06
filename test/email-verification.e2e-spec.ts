@@ -25,6 +25,8 @@ import { ProfileController } from './../src/profile/profile.controller';
 import { ProfileService } from './../src/profile/profile.service';
 import { Profile } from './../src/profile/entities/profile.entity';
 import { MailService, Mail } from './../src/mail/mail.service';
+import { AuthIdentity } from './../src/auth/entities/auth-identity';
+import { AuthProvider } from './../src/auth/enums/auth-provider.enum';
 
 const ACCESS_SECRET = 'access-secret-at-least-32-characters!!!';
 
@@ -47,6 +49,7 @@ describe('Email verification (e2e)', () => {
   let sent: Mail[];
   let users: User[];
   let verificationTokens: EmailVerificationToken[];
+  let identities: AuthIdentity[];
 
   const credentials = { email: 'adi@example.com', password: 'password123' };
 
@@ -58,7 +61,9 @@ describe('Email verification (e2e)', () => {
     sent = [];
     users = [];
     verificationTokens = [];
+    identities = [];
     const profiles: Profile[] = [];
+    let nextIdentityId = 1;
     const sessions: RefreshToken[] = [];
     let nextUserId = 1;
     let nextProfileId = 1;
@@ -108,6 +113,20 @@ describe('Email verification (e2e)', () => {
       },
     };
 
+    const identityRepo = {
+      findOneBy: (where: Partial<AuthIdentity>) =>
+        Promise.resolve(identities.find((i) => match(i, where)) ?? null),
+      create: (dto: Partial<AuthIdentity>) =>
+        Object.assign(new AuthIdentity(), dto),
+      save: (row: AuthIdentity) => {
+        if (!row.id) {
+          row.id = String(nextIdentityId++);
+          identities.push(row);
+        }
+        return Promise.resolve(row);
+      },
+    };
+
     const tokenRepo = {
       create: (dto: Partial<EmailVerificationToken>) =>
         Object.assign(new EmailVerificationToken(), dto),
@@ -144,12 +163,19 @@ describe('Email verification (e2e)', () => {
     const manager = {
       findOneBy: (_entity: unknown, where: Partial<Profile>) =>
         Promise.resolve(profiles.find((p) => match(p, where)) ?? null),
-      create: (_entity: unknown, dto: Partial<User & Profile>) =>
-        dto.email !== undefined
-          ? Object.assign(new User(), dto)
-          : Object.assign(new Profile(), dto),
-      save: (row: User | Profile) =>
-        row instanceof User ? userRepo.save(row) : profileRepo.save(row),
+      // Dispatch on the entity class, not the shape of the dto: UserService
+      // now creates a User, a Profile and an AuthIdentity through this.
+      create: (entity: unknown, dto: Record<string, unknown>) => {
+        if (entity === User) return Object.assign(new User(), dto);
+        if (entity === AuthIdentity)
+          return Object.assign(new AuthIdentity(), dto);
+        return Object.assign(new Profile(), dto);
+      },
+      save: (row: User | Profile | AuthIdentity) => {
+        if (row instanceof User) return userRepo.save(row);
+        if (row instanceof AuthIdentity) return identityRepo.save(row);
+        return profileRepo.save(row);
+      },
     };
 
     const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -173,6 +199,7 @@ describe('Email verification (e2e)', () => {
         { provide: getRepositoryToken(User), useValue: userRepo },
         { provide: getRepositoryToken(Profile), useValue: profileRepo },
         { provide: getRepositoryToken(RefreshToken), useValue: refreshRepo },
+        { provide: getRepositoryToken(AuthIdentity), useValue: identityRepo },
         {
           provide: getRepositoryToken(EmailVerificationToken),
           useValue: tokenRepo,
@@ -243,6 +270,19 @@ describe('Email verification (e2e)', () => {
       await signup().expect(201);
 
       expect(users[0].emailVerifiedAt).toBeNull();
+    });
+
+    it('puts the password on a PASSWORD identity, not on the user', async () => {
+      await signup().expect(201);
+
+      expect(JSON.stringify(users[0])).not.toContain('password');
+      expect(identities).toHaveLength(1);
+      expect(identities[0]).toMatchObject({
+        userId: users[0].id,
+        provider: AuthProvider.PASSWORD,
+        providerUserId: null,
+      });
+      expect(identities[0].passwordHash).not.toBe(credentials.password);
     });
 
     it('never puts the verification timestamp or hash in the response', async () => {

@@ -26,6 +26,7 @@ import { ProfileService } from './../src/profile/profile.service';
 import { Profile } from './../src/profile/entities/profile.entity';
 import { API_VERSIONED_PREFIX } from './../src/config/api-prefix';
 import { EmailVerificationService } from './../src/auth/email-verification.service';
+import { AuthIdentity } from './../src/auth/entities/auth-identity';
 
 const ACCESS_SECRET = 'access-secret-at-least-32-characters!!!';
 const REFRESH_SECRET = 'refresh-secret-at-least-32-characters!!';
@@ -42,9 +43,11 @@ function createFakes() {
   const users: User[] = [];
   const sessions: RefreshToken[] = [];
   const profiles: Profile[] = [];
+  const identities: AuthIdentity[] = [];
   let nextUserId = 1;
   let nextSessionId = 1;
   let nextProfileId = 1;
+  let nextIdentityId = 1;
 
   const match = <T extends object>(row: T, where: Partial<T>) =>
     Object.entries(where).every(
@@ -113,17 +116,35 @@ function createFakes() {
     },
   };
 
+  const identityRepo = {
+    findOneBy: (where: Partial<AuthIdentity>) =>
+      Promise.resolve(identities.find((i) => match(i, where)) ?? null),
+    create: (dto: Partial<AuthIdentity>) =>
+      Object.assign(new AuthIdentity(), dto),
+    save: (row: AuthIdentity) => {
+      if (!row.id) {
+        row.id = String(nextIdentityId++);
+        identities.push(row);
+      }
+      return Promise.resolve(row);
+    },
+  };
+
   // UserService.create() runs inside a transaction; this stands in for the
-  // EntityManager it hands to ProfileService
+  // EntityManager it hands to ProfileService and the identity
   const manager = {
     findOneBy: (_entity: unknown, where: Partial<Profile>) =>
       Promise.resolve(profiles.find((p) => match(p, where)) ?? null),
-    create: (_entity: unknown, dto: Partial<User & Profile>) =>
-      dto.email !== undefined
-        ? Object.assign(new User(), dto)
-        : Object.assign(new Profile(), dto),
-    save: (row: User | Profile) => {
+    // Dispatch on the entity class: three different rows come through here.
+    create: (entity: unknown, dto: Record<string, unknown>) => {
+      if (entity === User) return Object.assign(new User(), dto);
+      if (entity === AuthIdentity)
+        return Object.assign(new AuthIdentity(), dto);
+      return Object.assign(new Profile(), dto);
+    },
+    save: (row: User | Profile | AuthIdentity) => {
       if (row instanceof User) return userRepo.save(row);
+      if (row instanceof AuthIdentity) return identityRepo.save(row);
       return profileRepo.save(row);
     },
   };
@@ -136,9 +157,11 @@ function createFakes() {
     userRepo,
     refreshRepo,
     profileRepo,
+    identityRepo,
     dataSource,
     sessions,
     profiles,
+    identities,
     users,
   };
 }
@@ -176,6 +199,10 @@ describe('Auth + refresh (e2e)', () => {
         {
           provide: getRepositoryToken(RefreshToken),
           useValue: fakes.refreshRepo,
+        },
+        {
+          provide: getRepositoryToken(AuthIdentity),
+          useValue: fakes.identityRepo,
         },
         { provide: APP_GUARD, useClass: JwtAuthGuard },
         // Stubbed here on purpose: this suite is about sessions, and the

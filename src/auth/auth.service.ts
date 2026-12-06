@@ -33,14 +33,19 @@ export class AuthService {
   ) {}
 
   async signIn(email: string, password: string): Promise<AuthSession> {
-    const user = await this.userService.findByEmail(email);
+    // One lookup for the account *and* its password hash, which now lives on
+    // the PASSWORD row in auth_identities rather than on the user. null covers
+    // three cases on purpose — no such address, no password identity (a
+    // Google-only account), and a row with no hash — because signin must not
+    // tell them apart any more than it tells apart a wrong password.
+    const found = await this.userService.findForPasswordLogin(email);
     const passwordMatches =
-      user !== null && (await bcrypt.compare(password, user.passwordHash));
+      found !== null && (await bcrypt.compare(password, found.passwordHash));
 
     if (!passwordMatches)
       throw new UnauthorizedException('Invalid credentials');
 
-    return this.startSession(user);
+    return this.startSession(found.user);
   }
 
   async signup(createUserDto: CreateUserDto): Promise<AuthSession> {

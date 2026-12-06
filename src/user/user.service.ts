@@ -7,6 +7,8 @@ import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { InjectRepository } from '@nestjs/typeorm';
 import { User } from './entities/user.entity';
+import { AuthIdentity } from '../auth/entities/auth-identity';
+import { AuthProvider } from '../auth/enums/auth-provider.enum';
 import { ProfileService } from '../profile/profile.service';
 import { PaginationQueryDto } from '../common/dto/pagination-query.dto';
 import { paginate, Paginated } from '../common/pagination';
@@ -18,6 +20,8 @@ export class UserService {
   constructor(
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
+    @InjectRepository(AuthIdentity)
+    private readonly identityRepo: Repository<AuthIdentity>,
     private readonly dataSource: DataSource,
     private readonly profileService: ProfileService,
   ) {}
@@ -32,9 +36,20 @@ export class UserService {
 
     return this.dataSource.transaction(async (manager) => {
       const user = await manager.save(
-        manager.create(User, { email, passwordHash, emailVerifiedAt: null }),
+        manager.create(User, { email, emailVerifiedAt: null }),
       );
       await this.profileService.createForUser(manager, user.id, user.email);
+      // In the same transaction as the user, for the same reason the profile
+      // is: a committed user with no identity is an account nobody can sign
+      // in to, and nothing in the app would ever notice.
+      await manager.save(
+        manager.create(AuthIdentity, {
+          userId: user.id,
+          provider: AuthProvider.PASSWORD,
+          providerUserId: null,
+          passwordHash,
+        }),
+      );
 
       return user;
     });
@@ -46,6 +61,29 @@ export class UserService {
 
   findByEmail(email: string) {
     return this.userRepo.findOneBy({ email });
+  }
+
+  /**
+   * The account behind an email address together with its password hash, or
+   * null — which is also the answer when the address exists but has no password
+   * identity, as a Google-only account will not.
+   *
+   * Returns null rather than throwing, exactly as findByEmail does, because
+   * signin needs "no" to be indistinguishable from "wrong password".
+   */
+  async findForPasswordLogin(
+    email: string,
+  ): Promise<{ user: User; passwordHash: string } | null> {
+    const user = await this.userRepo.findOneBy({ email });
+    if (!user) return null;
+
+    const identity = await this.identityRepo.findOneBy({
+      userId: user.id,
+      provider: AuthProvider.PASSWORD,
+    });
+    if (!identity?.passwordHash) return null;
+
+    return { user, passwordHash: identity.passwordHash };
   }
 
   async findOne(id: string) {
@@ -71,9 +109,39 @@ export class UserService {
       user.emailVerifiedAt = null;
     }
 
-    if (password) user.passwordHash = await bcrypt.hash(password, 10);
+    const saved = await this.userRepo.save(user);
 
-    return this.userRepo.save(user);
+    if (password) await this.setPassword(user.id, password);
+
+    return saved;
+  }
+
+  /**
+   * Sets or replaces the account's password, creating the identity if it has
+   * none — which is how a Google-only account later gains a password.
+   */
+  async setPassword(userId: string, password: string): Promise<void> {
+    const passwordHash = await bcrypt.hash(password, 10);
+    const existing = await this.identityRepo.findOneBy({
+      userId,
+      provider: AuthProvider.PASSWORD,
+    });
+
+    if (existing) {
+      existing.passwordHash = passwordHash;
+      await this.identityRepo.save(existing);
+
+      return;
+    }
+
+    await this.identityRepo.save(
+      this.identityRepo.create({
+        userId,
+        provider: AuthProvider.PASSWORD,
+        providerUserId: null,
+        passwordHash,
+      }),
+    );
   }
 
   /**

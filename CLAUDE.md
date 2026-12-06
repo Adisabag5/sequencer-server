@@ -91,6 +91,8 @@ src/
     email-verification.service.ts   issues/redeems the confirmation links
     entities/refresh-token.ts   one row per session; sha256 hash, expiry, revoked_at/reason
     entities/email-verification-token.ts   same shape; sha256 hash, expiry, used_at
+    entities/auth-identity.ts   one row per provider; the password hash lives HERE
+    enums/auth-provider.enum.ts   AuthProvider.PASSWORD (GOOGLE/APPLE come later)
     strategies/jwt.strategy.ts          'jwt' — Bearer header, access secret
     strategies/jwt-refresh.strategy.ts  'jwt-refresh' — reads the cookie, refresh secret
     guards/jwt-auth.guard.ts            the global guard; lets @Public() through
@@ -102,8 +104,9 @@ src/
   collection/              entity: unique (user_id, name). Every method scoped by userId.
   beat/                    entity: json `data`. Service checks ownership, data.version, size.
   user/                    the DB-backed "learn persistence" module.
-                           user.service: findByEmail() returns null, never 404 — login needs that.
-                           user.entity: @Exclude() on passwordHash; role enum column.
+                           user.service: findByEmail() returns null, never 404 — login needs that;
+                           findForPasswordLogin() returns the user AND the hash, or null.
+                           user.entity: NO password_hash — see auth/entities/auth-identity.ts.
 test/                      app.e2e-spec.ts and auth.e2e-spec.ts; neither needs a live DB
 Dockerfile                 two-stage image (build, then dist + prod deps only)
 docker-compose.yml         Traefik (TLS) + app + MySQL 8.4; only Traefik publishes a port
@@ -293,6 +296,18 @@ revocation, and therefore a real `signout`, possible at all.
 - `signOut` revokes only the presented session; `revokeAllForUser()` is for password changes
   and reuse detection.
 
+**Password is a provider, not a special case.** `AuthService.signIn` asks
+`UserService.findForPasswordLogin(email)` for the user *and* the hash in one call, and gets
+`null` for three different situations on purpose: no such address, no `PASSWORD` identity (a
+Google-only account), and an identity with no hash. Signin must no more distinguish those
+than it distinguishes a wrong password — otherwise it answers "does this person sign in with
+Google?" to anyone who asks.
+
+`UserService` owns the password identity (`setPassword`, and creating it inside `create`'s
+transaction), and `AuthIdentity` is registered with `TypeOrmModule.forFeature` in
+**UserModule** rather than only AuthModule. Reaching for AuthModule instead would be a
+cycle: AuthModule already imports UserModule.
+
 ## Email verification
 
 Signup mails a confirmation link; `POST /auth/verify-email` redeems it and sets
@@ -359,8 +374,12 @@ since it is exactly the kind of thing that breaks silently.
 
 ## Data model
 
-`users`: `id` bigint PK auto · `email` varchar(100) unique · `password_hash` · `role` enum
+`users`: `id` bigint PK auto · `email` varchar(100) unique · `role` enum
 (`ADMIN`/`USER`, default `USER`) · `email_verified_at` (null) · `created_at`
+
+**No `password_hash` on `users`.** Credentials live in `auth_identities`, one row per
+provider, so an account with no password at all is representable — which is what a
+Google-only user is. `@Exclude()` and `@ApiHideProperty()` moved there with the hash.
 
 `email_verified_at` is a timestamp rather than a flag because "when" answers questions a
 boolean cannot, and a boolean is one `!== null` away. Responses expose only the boolean.
@@ -369,6 +388,13 @@ boolean cannot, and a boolean is one `!== null` away. Responses expose only the 
 purpose: signup is public, so a settable role would let anyone mint an admin, and
 `forbidNonWhitelisted` turns a client-sent `role` into a 400. It comes from the column
 default; promoting is out of band, via `pnpm set-role`.
+
+`auth_identities`: `id` · `user_id` FK→users (CASCADE) · `provider` enum (`PASSWORD`) ·
+`provider_user_id` varchar(255) (null for password) · `password_hash` varchar(255) (null for
+every external provider) · `created_at`. Unique on `(user_id, provider)` — you cannot have
+two passwords — and on `(provider, provider_user_id)`, so two users cannot claim one Google
+account. The second index tolerates every password row sharing a NULL `provider_user_id`
+because **MySQL counts NULLs in a unique index as distinct from each other**.
 
 `email_verification_tokens`: `id` · `user_id` FK→users (CASCADE) · `token_hash` varchar(64)
 unique · `expires_at` · `used_at` (null) · `created_at`. One row per link ever mailed.
@@ -411,6 +437,9 @@ caller's id and throws `ForbiddenException` on someone else's row.
 3. **A beat belongs to exactly one collection** (`collection_id`, nullable while unfiled).
    No join table, no multi-collection membership.
 4. **Pagination** is `{items, meta}`; the frontend is built against it.
+5. **Credentials live in `auth_identities`**, with password as one provider among several.
+   Not a nullable `password_hash` on `users`: that makes "has no password" and "row not
+   written yet" the same state, and there is nowhere to put a provider's subject id.
 
 ## Config
 
@@ -499,7 +528,7 @@ Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, re
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
 Profiles, collections and beats are in with ownership checks throughout. Every route is
 versioned under `/api/v1`, and signup confirms the address by mail.
-**Current totals: `pnpm test` 132 unit, `pnpm test:e2e` 41 e2e.** Neither suite needs a live
+**Current totals: `pnpm test` 139 unit, `pnpm test:e2e` 42 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with
@@ -510,8 +539,8 @@ database backups. `DEPLOY.md` is the runbook. Deliberately **one app replica** �
 `migrationsRun` at boot and in-memory rate-limit
 counters both assume a single instance.
 
-Not done, and the obvious next steps: automated deploys; the `auth_identities` table and
-then Google/Apple sign-in, which email verification is the prerequisite for.
+Not done, and the obvious next steps: automated deploys; Google and then Apple sign-in, now
+that email verification and `auth_identities` are both in place.
 
 **CI** (`.github/workflows/ci.yml`) runs on every PR and every push to `main`: install,
 `lint:check`, `typecheck`, both suites, `build`. No MySQL, no `.env`. It must stay
