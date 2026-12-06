@@ -30,14 +30,16 @@ import { REFRESH_COOKIE, refreshCookieOptions } from './cookies';
 import { REFRESH_COOKIE_SCHEME } from '../config/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { AUTH_THROTTLE } from '../config/throttle';
+import { API_VERSIONED_PREFIX } from '../config/api-prefix';
 
 interface RefreshRequest extends Request {
   user: { id: string; refreshToken: string };
 }
 
 const SETS_REFRESH_COOKIE =
-  'Also sets the httpOnly refresh cookie on /api/auth. Swagger UI cannot ' +
-  'show it — the browser stores it and sends it on refresh/signout by itself.';
+  `Also sets the httpOnly refresh cookie on /${API_VERSIONED_PREFIX}/auth. ` +
+  'Swagger UI cannot show it — the browser stores it and sends it on ' +
+  'refresh/signout by itself.';
 
 @ApiTags('auth')
 @Controller('auth')
