@@ -6,6 +6,7 @@ import { AuthService } from './auth.service';
 import { User } from '../user/entities/user.entity';
 import { REFRESH_COOKIE } from './cookies';
 import { API_VERSIONED_PREFIX } from '../config/api-prefix';
+import { EmailVerificationService } from './email-verification.service';
 
 describe('AuthController', () => {
   let controller: AuthController;
@@ -15,6 +16,7 @@ describe('AuthController', () => {
     signOut: jest.Mock;
     refresh: jest.Mock;
   };
+  let emailVerification: { verify: jest.Mock; resendTo: jest.Mock };
   let res: { cookie: jest.Mock; clearCookie: jest.Mock };
 
   const session = () => ({
@@ -31,12 +33,22 @@ describe('AuthController', () => {
       refresh: jest.fn().mockResolvedValue(session()),
       signOut: jest.fn().mockResolvedValue({ message: 'Signed out.' }),
     };
+    emailVerification = {
+      verify: jest
+        .fn()
+        .mockResolvedValue({ message: 'Email address confirmed.' }),
+      resendTo: jest.fn().mockResolvedValue({ message: 'If that address...' }),
+    };
     res = { cookie: jest.fn(), clearCookie: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [AuthController],
       providers: [
         { provide: AuthService, useValue: authService },
+        {
+          provide: EmailVerificationService,
+          useValue: emailVerification,
+        },
         { provide: ConfigService, useValue: { get: () => 'test' } },
       ],
     }).compile();
@@ -105,5 +117,18 @@ describe('AuthController', () => {
       REFRESH_COOKIE,
       expect.objectContaining({ path: `/${API_VERSIONED_PREFIX}/auth` }),
     );
+  });
+
+  it('hands the verification token straight to the service', async () => {
+    const result = await controller.verifyEmail({ token: 'mailed.token' });
+
+    expect(emailVerification.verify).toHaveBeenCalledWith('mailed.token');
+    expect(result.message).toBe('Email address confirmed.');
+  });
+
+  it('hands a resend request straight to the service', async () => {
+    await controller.resendVerification({ email: 'adi@example.com' });
+
+    expect(emailVerification.resendTo).toHaveBeenCalledWith('adi@example.com');
   });
 });

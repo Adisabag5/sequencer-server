@@ -25,6 +25,7 @@ import { DataSource } from 'typeorm';
 import { ProfileService } from './../src/profile/profile.service';
 import { Profile } from './../src/profile/entities/profile.entity';
 import { API_VERSIONED_PREFIX } from './../src/config/api-prefix';
+import { EmailVerificationService } from './../src/auth/email-verification.service';
 
 const ACCESS_SECRET = 'access-secret-at-least-32-characters!!!';
 const REFRESH_SECRET = 'refresh-secret-at-least-32-characters!!';
@@ -177,6 +178,16 @@ describe('Auth + refresh (e2e)', () => {
           useValue: fakes.refreshRepo,
         },
         { provide: APP_GUARD, useClass: JwtAuthGuard },
+        // Stubbed here on purpose: this suite is about sessions, and the
+        // verification flow has its own (email-verification.e2e-spec.ts).
+        {
+          provide: EmailVerificationService,
+          useValue: {
+            sendTo: () => Promise.resolve(),
+            verify: () => Promise.resolve({ message: 'ok' }),
+            resendTo: () => Promise.resolve({ message: 'ok' }),
+          },
+        },
       ],
     }).compile();
 

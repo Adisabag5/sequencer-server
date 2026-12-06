@@ -8,7 +8,8 @@ import {
   JoinColumn,
   Index,
 } from 'typeorm';
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Exclude } from 'class-transformer';
 import { User } from '../../user/entities/user.entity';
 
 @Entity('profiles')
@@ -19,6 +20,10 @@ export class Profile {
 
   // The relation itself is not documented: it is only loaded when a service
   // asks for it, so a schema promising it would be lying on most responses.
+  // @Exclude() because findMine() *does* load it, to read emailVerifiedAt, and
+  // without this the whole user row would ride along in the response — a
+  // profile lookup is not the place to hand out an account's internals.
+  @Exclude()
   @OneToOne(() => User, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'user_id' })
   user!: User;
@@ -67,4 +72,23 @@ export class Profile {
   @ApiProperty()
   @UpdateDateColumn({ name: 'updated_at' })
   updatedAt!: Date;
+
+  /**
+   * Not a column, and not always present.
+   *
+   * Whether the *account* behind this profile has confirmed its email address.
+   * It lives on `users`, and is attached here only by `findMine()`, so it
+   * appears on `GET /profiles/me` and is absent from a lookup by username —
+   * one person's confirmation state is nobody else's business.
+   *
+   * A boolean, not the timestamp: Pulse needs to know whether to show its nag,
+   * not when the address was confirmed.
+   */
+  @ApiPropertyOptional({
+    example: true,
+    description:
+      "Whether the account's email address is confirmed. Present on " +
+      '/profiles/me only. An unverified account still works normally.',
+  })
+  emailVerified?: boolean;
 }
