@@ -49,21 +49,29 @@ relative path, no CORS.
 
 ### Where to build the frontend
 
-`pnpm build` on the VPS works but puts Node, pnpm and a few hundred MB of
-`node_modules` on a box that otherwise only needs Docker — and an Angular build can be
-OOM-killed on the smallest plans. Building where you already develop and shipping the
-output is the smaller moving part:
+**In CI, and it deploys itself.** A merge to `visual-sequencer`'s `main` builds the app and
+rsyncs it onto this box — see that repo's own
+[`DEPLOY.md`](https://github.com/Adisabag5/visual-sequencer/blob/main/DEPLOY.md). Nothing
+here needs doing for a frontend release, and nothing restarts.
+
+By hand, when Actions is down:
 
 ```bash
 cd ~/DEV/visual-sequencer
 pnpm install --frozen-lockfile
 pnpm build
-rsync -a --delete dist/pulse/browser/ \
-  root@<vps-ip>:/var/www/pulse/client/
+rsync -a --exclude index.html dist/beat-it/browser/ root@<vps-ip>:/var/www/pulse/client/
+rsync -a --delete            dist/beat-it/browser/ root@<vps-ip>:/var/www/pulse/client/
 ```
 
-`--delete` matters: without it, files from an older build stay behind and the browser can
-load a stale chunk that no longer matches `index.html`.
+Not on the VPS: `pnpm build` there puts Node, pnpm and a few hundred MB of `node_modules`
+on a box that otherwise needs only Docker, and an Angular build can be OOM-killed on the
+smallest plans.
+
+Two passes, not one, and `--delete` only on the second. `index.html` names content-hashed
+chunks, so copying it first serves a page referencing assets that are not up yet; and
+without `--delete` at all, old chunks accumulate forever. The pipeline does the same two
+passes for the same reason.
 
 ### Pointing the domain at it
 
@@ -145,12 +153,18 @@ store it.
 
 ## Each deploy
 
+Both halves are automated now — the frontend from
+[`visual-sequencer`](https://github.com/Adisabag5/visual-sequencer/blob/main/DEPLOY.md)'s
+own workflow, the backend from this repo's (see *Each deploy* under Docker, below). What
+follows is the manual equivalent, which is still the fallback:
+
 ```bash
 # 1. Frontend — built wherever you build, copied to CLIENT_DIST
 cd visual-sequencer
 pnpm install --frozen-lockfile
 pnpm build
-rsync -a --delete dist/pulse/browser/ user@vps:/var/www/pulse/client/
+rsync -a --exclude index.html dist/beat-it/browser/ user@vps:/var/www/pulse/client/
+rsync -a --delete            dist/beat-it/browser/ user@vps:/var/www/pulse/client/
 
 # 2. Backend
 cd sequencer-server
@@ -362,6 +376,12 @@ docker compose up -d
 docker image prune -f
 ```
 
+Pulse's client deploys from its own repository on the same principle, and the two never
+wait for each other: `Adisabag5/visual-sequencer`'s workflow rsyncs the built app into the
+bind mount, with no gate and no restart, because there is no schema change in a frontend
+release. Its [`DEPLOY.md`](https://github.com/Adisabag5/visual-sequencer/blob/main/DEPLOY.md)
+is the other half of this runbook.
+
 The `git reset --hard` is there because the compose file, the Traefik labels and the
 migrations all live in the repo: the checkout has to match the image being started, or a
 deploy can run a new image against last week's compose configuration. It leaves untracked
@@ -519,15 +539,24 @@ refuses to boot for want of an `index.html`. So the client is copied up *first*:
 ssh you@vps 'sudo mkdir -p /var/www/pulse/client && sudo chown -R $USER /var/www/pulse/client'
 ```
 
-Then, from the `visual-sequencer` repo on your machine:
+Then let `visual-sequencer`'s deploy workflow fill it — a merge to its `main` is all it
+takes, and its [`DEPLOY.md`](https://github.com/Adisabag5/visual-sequencer/blob/main/DEPLOY.md)
+documents that flow. By hand, from that repo on your machine:
 
 ```bash
-pnpm build --configuration production
-rsync -a --delete dist/pulse/browser/ you@vps:/var/www/pulse/client/
+pnpm build
+rsync -a --exclude index.html dist/beat-it/browser/ you@vps:/var/www/pulse/client/
+rsync -a --delete            dist/beat-it/browser/ you@vps:/var/www/pulse/client/
 ```
 
 `--delete` matters: Angular hashes filenames (`main-J2H5NPNG.js`), so without it every
-deploy leaves the previous build's chunks behind and the directory grows forever.
+deploy leaves the previous build's chunks behind and the directory grows forever. The
+two-pass split matters for the other direction — `index.html` must not go up before the
+chunks it names.
+
+**Order, on a brand-new box:** the client has to be there before the server's first `up`,
+or the server refuses to boot for want of an `index.html`. That is the right failure, but
+it means the first client deploy comes first.
 
 A bind mount rather than baking the client into the server image, because the two
 repositories release on their own schedules — a frontend fix should not need a server
