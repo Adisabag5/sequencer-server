@@ -5,6 +5,7 @@ import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { User } from '../user/entities/user.entity';
 import { REFRESH_COOKIE } from './cookies';
+import { API_VERSIONED_PREFIX } from '../config/api-prefix';
 
 describe('AuthController', () => {
   let controller: AuthController;
@@ -74,8 +75,9 @@ describe('AuthController', () => {
     expect(name).toBe(REFRESH_COOKIE);
     expect(value).toBe('refresh.jwt');
     expect(options.httpOnly).toBe(true);
-    // scoped under the API prefix, so ordinary API calls never carry it
-    expect(options.path).toBe('/api/auth');
+    // scoped under the versioned API prefix, so ordinary API calls never
+    // carry it — and so it follows the auth routes when the version moves
+    expect(options.path).toBe(`/${API_VERSIONED_PREFIX}/auth`);
   });
 
   it('refresh rotates using the token the guard put on the request', async () => {
@@ -101,7 +103,7 @@ describe('AuthController', () => {
     expect(authService.signOut).toHaveBeenCalledWith('presented.jwt');
     expect(res.clearCookie).toHaveBeenCalledWith(
       REFRESH_COOKIE,
-      expect.objectContaining({ path: '/api/auth' }),
+      expect.objectContaining({ path: `/${API_VERSIONED_PREFIX}/auth` }),
     );
   });
 });

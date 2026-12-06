@@ -24,6 +24,7 @@ import { Role } from './../src/auth/enums/roles.enum';
 import { DataSource } from 'typeorm';
 import { ProfileService } from './../src/profile/profile.service';
 import { Profile } from './../src/profile/entities/profile.entity';
+import { API_VERSIONED_PREFIX } from './../src/config/api-prefix';
 
 const ACCESS_SECRET = 'access-secret-at-least-32-characters!!!';
 const REFRESH_SECRET = 'refresh-secret-at-least-32-characters!!';
@@ -226,7 +227,9 @@ describe('Auth + refresh (e2e)', () => {
       );
       expect(cookie).toBeDefined();
       expect(cookie).toContain('HttpOnly');
-      expect(cookie).toContain('Path=/api/auth');
+      // Derived, not spelled out: the cookie's Path tracks the API version,
+      // and a cookie on the wrong path is sent on no request at all.
+      expect(cookie).toContain(`Path=/${API_VERSIONED_PREFIX}/auth`);
       expect(JSON.stringify(body)).not.toContain('refresh_token');
     });
 

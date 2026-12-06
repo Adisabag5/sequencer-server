@@ -1,12 +1,20 @@
 import { ConfigService } from '@nestjs/config';
 import { CookieOptions, Request } from 'express';
 import { NodeEnv } from '../config/env.validation';
-import { API_PREFIX } from '../config/api-prefix';
+import { API_VERSIONED_PREFIX } from '../config/api-prefix';
 
 export const REFRESH_COOKIE = 'refresh_token';
 
-/** Scoped to the auth routes, so ordinary API calls never carry the cookie. */
-const COOKIE_PATH = `/${API_PREFIX}/auth`;
+/**
+ * Scoped to the auth routes, so ordinary API calls never carry the cookie.
+ *
+ * Versioned, because the auth routes are: a cookie left at `/api/auth` would be
+ * sent on nothing the app actually calls. The cost of moving it is that every
+ * session alive at deploy time stops refreshing and signs out once — which is
+ * the honest price of the path changing, and cheaper than widening the scope to
+ * `/api` and shipping the cookie on every request.
+ */
+const COOKIE_PATH = `/${API_VERSIONED_PREFIX}/auth`;
 
 export function refreshCookieOptions(
   config: ConfigService,
