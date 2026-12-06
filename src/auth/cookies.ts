@@ -1,5 +1,5 @@
 import { ConfigService } from '@nestjs/config';
-import { CookieOptions, Request } from 'express';
+import { CookieOptions, Request, Response } from 'express';
 import { NodeEnv } from '../config/env.validation';
 import { API_VERSIONED_PREFIX } from '../config/api-prefix';
 
@@ -39,4 +39,24 @@ export function readRefreshCookie(req: Request): string | null {
   const cookies = req.cookies as Record<string, string> | undefined;
 
   return cookies?.[REFRESH_COOKIE] ?? null;
+}
+
+/**
+ * Sets the refresh cookie for a session that has just started.
+ *
+ * Shared by every route that starts one — password signup/signin, refresh, and
+ * now the Google callback — so there is one place that decides how the cookie
+ * is written. Returns nothing: what the body should contain differs between a
+ * JSON route and a redirect, and only the cookie is common.
+ */
+export function sendRefreshCookie(
+  res: Response,
+  config: ConfigService,
+  session: { refresh_token: string; refresh_expires_at: Date },
+): void {
+  res.cookie(
+    REFRESH_COOKIE,
+    session.refresh_token,
+    refreshCookieOptions(config, session.refresh_expires_at),
+  );
 }

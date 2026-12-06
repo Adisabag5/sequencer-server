@@ -111,9 +111,37 @@ export class EnvironmentVariables {
   @IsEmail()
   MAIL_FROM?: string;
 
-  @ValidateIf((env: EnvironmentVariables) => env.RESEND_API_KEY !== undefined)
+  @ValidateIf(
+    (env: EnvironmentVariables) =>
+      env.RESEND_API_KEY !== undefined || env.GOOGLE_CLIENT_ID !== undefined,
+  )
   @IsUrl({ require_tld: false, require_protocol: true })
   APP_URL?: string;
+
+  /**
+   * Google sign-in. All three or none: the routes are registered only when the
+   * id and secret are both present (see GoogleAuthModule), and the callback URL
+   * has to match what is registered in the Google console exactly.
+   *
+   * GOOGLE_CALLBACK_URL is explicit rather than derived from APP_URL, because
+   * it is on the *API* and APP_URL is on the client. They are the same origin in
+   * production and different ones in development, so deriving it would work in
+   * exactly one environment and fail confusingly in the other. APP_URL is also
+   * required once this is set — it is where the callback sends the browser.
+   */
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  GOOGLE_CLIENT_ID?: string;
+
+  @ValidateIf((env: EnvironmentVariables) => env.GOOGLE_CLIENT_ID !== undefined)
+  @IsString()
+  @IsNotEmpty()
+  GOOGLE_CLIENT_SECRET?: string;
+
+  @ValidateIf((env: EnvironmentVariables) => env.GOOGLE_CLIENT_ID !== undefined)
+  @IsUrl({ require_tld: false, require_protocol: true })
+  GOOGLE_CALLBACK_URL?: string;
 
   /**
    * How many reverse proxies sit in front of the app — 1 behind the nginx in

@@ -26,6 +26,7 @@ depends on it, and no task needs it: every rule that affects code is in this fil
 
 Node 24 LTS (`.nvmrc`) · TypeScript 5.7 (ESM `nodenext`, `strictNullChecks` on, `noImplicitAny` off)
 NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger` 11 · `bcrypt`
+· `passport-google-oauth20`
 · `class-transformer` +
 `class-validator` · `@nestjs/jwt` + `@nestjs/passport` + `passport-jwt` · Jest + Supertest
 · pnpm 10.33 (pinned via `packageManager`)
@@ -92,7 +93,12 @@ src/
     entities/refresh-token.ts   one row per session; sha256 hash, expiry, revoked_at/reason
     entities/email-verification-token.ts   same shape; sha256 hash, expiry, used_at
     entities/auth-identity.ts   one row per provider; the password hash lives HERE
-    enums/auth-provider.enum.ts   AuthProvider.PASSWORD (GOOGLE/APPLE come later)
+    enums/auth-provider.enum.ts   AuthProvider.PASSWORD | GOOGLE (APPLE comes later)
+    external-identity.service.ts   links/creates from a provider profile — the GATE
+    google-auth.module.ts   DYNAMIC: registers the routes only if the creds exist
+    google-auth.controller.ts   GET /auth/google + /callback; redirects, no token in URL
+    strategies/google.strategy.ts   'google' — the OAuth dance, nothing else
+    guards/google-auth.guard.ts     named, so a test can override it
     strategies/jwt.strategy.ts          'jwt' — Bearer header, access secret
     strategies/jwt-refresh.strategy.ts  'jwt-refresh' — reads the cookie, refresh secret
     guards/jwt-auth.guard.ts            the global guard; lets @Public() through
@@ -126,6 +132,8 @@ ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron
 | POST | `/api/v1/auth/signout` | AuthService.signOut | cookie-authenticated; revokes **this** session only |
 | POST | `/api/v1/auth/verify-email` | EmailVerificationService.verify | `@Public()`; **200**; one 400 for unknown/expired/used |
 | POST | `/api/v1/auth/resend-verification` | resendTo | `@Public()`; **200** whatever the address; strict budget |
+| GET | `/api/v1/auth/google` | GoogleAuthGuard | `@Public()`; 302 to Google. **Only if configured** |
+| GET | `/api/v1/auth/google/callback` | ExternalIdentityService.signIn | `@Public()`; **302** + refresh cookie; 401/409 |
 | GET | `/api/v1/profiles/me` | ProfileService.findMine | own profile, **plus `emailVerified`** |
 | PATCH | `/api/v1/profiles/me` | update | 409 if the username is taken |
 | GET | `/api/v1/profiles/:username` | findByUsername | 404 if missing |
@@ -308,6 +316,46 @@ transaction), and `AuthIdentity` is registered with `TypeOrmModule.forFeature` i
 **UserModule** rather than only AuthModule. Reaching for AuthModule instead would be a
 cycle: AuthModule already imports UserModule.
 
+## Google sign-in
+
+`GET /auth/google` redirects to Google; the callback ends with **our own** session — an
+access token and a rotating refresh cookie, identical to a password sign-in. Google's token
+is never stored or passed around: one session model, one revocation path.
+
+`ExternalIdentityService` holds every decision and is provider-agnostic, so Apple adds a
+strategy and changes nothing here. Three paths:
+
+1. **Known identity** — seen this provider subject before, sign in. It deliberately does
+   *not* re-check the provider's `email_verified` here; the link was established once, and
+   re-deciding it every sign-in would lock someone out over a change at Google.
+2. **Known email, new identity** — link the two, **but only if our account's address is
+   confirmed**. If not, 409. This single check is what the whole email-verification task
+   existed to make possible: registering with someone else's address and waiting for them
+   to use Google is a known account-takeover path.
+3. **Unknown email** — create the account, with no password identity at all, and set
+   `email_verified_at` from the provider's claim. Nagging someone to confirm an address
+   Google just confirmed would be theatre, and leaving it null would trip the gate above if
+   they later link Apple.
+
+- **Matched on the provider's `sub`, never the email.** An address can move between Google
+  accounts; the subject cannot, so matching on email would eventually hand one person's
+  account to another.
+- **`emailVerified` is `=== true`, not truthy and not defaulted.** An absent or unexpected
+  claim reads as *not verified* — failing closed costs a refused sign-in someone will
+  report, while failing open reopens the takeover path.
+- **The callback redirects with no access token in the URL.** Appending one as a query
+  param or a fragment puts a live credential in browser history, the `Referer` header and
+  anything logging in between. Only the httpOnly cookie crosses; the client then calls
+  `POST /auth/refresh`, which it already does on every page load.
+- **`GoogleAuthModule` is a dynamic module**, registering the controller and strategy only
+  when `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are both set. It has to be a
+  registration decision, not a runtime check: `passport-google-oauth20` throws on an empty
+  `clientID`, so a strategy built without credentials fails the whole boot. Unconfigured,
+  the routes 404 — the honest answer — and it reads `process.env` directly because module
+  registration happens before there is a ConfigService to ask.
+- `GoogleAuthGuard` is a named class rather than `AuthGuard('google')` inline, because that
+  call returns a new class each time and leaves nothing for `overrideGuard()` to target.
+
 ## Email verification
 
 Signup mails a confirmation link; `POST /auth/verify-email` redeems it and sets
@@ -451,7 +499,8 @@ fails startup instead of surfacing as a connection error later. **Never print or
 Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NAME` ·
 `JWT_SECRET` (≥32) `JWT_EXPIRES_IN` · `JWT_REFRESH_SECRET` (≥32, **different**)
 `JWT_REFRESH_EXPIRES_IN` · `CORS_ORIGIN` (comma-separated; `credentials: true` forbids `*`)
-· optional `CLIENT_DIST`, `TRUST_PROXY`, `RESEND_API_KEY`, `MAIL_FROM`, `APP_URL`.
+· optional `CLIENT_DIST`, `TRUST_PROXY`, `RESEND_API_KEY`, `MAIL_FROM`, `APP_URL`,
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`.
 
 - The `DB_` prefix exists because `@nestjs/config` does **not** override variables already
   present in the environment, so an unprefixed name could lose to the OS or CI.
@@ -482,6 +531,12 @@ Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NA
 - `APP_URL` is deliberately not taken from `CORS_ORIGIN`'s first entry. That list is about
   who may *call* the API; adding an origin to it should not silently change where a mailed
   link points.
+- The three `GOOGLE_*` keys are all-or-none, same `@ValidateIf` trick, and `APP_URL` becomes
+  required once they are set. **`GOOGLE_CALLBACK_URL` is explicit rather than derived from
+  `APP_URL`**: it is on the API and `APP_URL` is on the client, which are one origin in
+  production and two in development — deriving it would work in exactly one environment.
+  It must also match an authorised redirect URI in the Google console character for
+  character, or Google answers `redirect_uri_mismatch`.
 
 ## Errors
 
@@ -528,7 +583,7 @@ Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, re
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
 Profiles, collections and beats are in with ownership checks throughout. Every route is
 versioned under `/api/v1`, and signup confirms the address by mail.
-**Current totals: `pnpm test` 139 unit, `pnpm test:e2e` 42 e2e.** Neither suite needs a live
+**Current totals: `pnpm test` 157 unit, `pnpm test:e2e` 51 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with
@@ -539,8 +594,7 @@ database backups. `DEPLOY.md` is the runbook. Deliberately **one app replica** �
 `migrationsRun` at boot and in-memory rate-limit
 counters both assume a single instance.
 
-Not done, and the obvious next steps: automated deploys; Google and then Apple sign-in, now
-that email verification and `auth_identities` are both in place.
+Not done, and the obvious next steps: automated deploys; Apple sign-in.
 
 **CI** (`.github/workflows/ci.yml`) runs on every PR and every push to `main`: install,
 `lint:check`, `typecheck`, both suites, `build`. No MySQL, no `.env`. It must stay

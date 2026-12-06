@@ -30,7 +30,11 @@ import { AuthResponseDto, MessageResponseDto } from './dto/auth-response.dto';
 import { CreateUserDto } from '../user/dto/create-user.dto';
 import { Public } from './decorators/public.decorator';
 import { JwtRefreshGuard } from './guards/jwt-refresh.guard';
-import { REFRESH_COOKIE, refreshCookieOptions } from './cookies';
+import {
+  REFRESH_COOKIE,
+  refreshCookieOptions,
+  sendRefreshCookie,
+} from './cookies';
 import { REFRESH_COOKIE_SCHEME } from '../config/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { AUTH_THROTTLE } from '../config/throttle';
@@ -197,11 +201,7 @@ export class AuthController {
   }
 
   private sendSession(session: AuthSession, res: Response): AuthResponse {
-    res.cookie(
-      REFRESH_COOKIE,
-      session.refresh_token,
-      refreshCookieOptions(this.config, session.refresh_expires_at),
-    );
+    sendRefreshCookie(res, this.config, session);
 
     return { access_token: session.access_token, user: session.user };
   }
