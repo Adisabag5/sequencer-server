@@ -16,6 +16,7 @@ import { MailModule } from '../mail/mail.module';
 import { AuthIdentity } from './entities/auth-identity';
 import { ExternalIdentityService } from './external-identity.service';
 import { GoogleAuthModule } from './google-auth.module';
+import { AppleAuthModule } from './apple-auth.module';
 import { ProfileModule } from '../profile/profile.module';
 
 @Module({
@@ -32,6 +33,7 @@ import { ProfileModule } from '../profile/profile.module';
     // Registers the Google routes only when the credentials exist; see the
     // module for why that cannot be a runtime check.
     GoogleAuthModule.register(),
+    AppleAuthModule.register(),
 
     JwtModule.registerAsync({
       imports: [ConfigModule],

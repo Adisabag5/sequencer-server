@@ -1,0 +1,170 @@
+import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { PassportStrategy } from '@nestjs/passport';
+import { ConfigService } from '@nestjs/config';
+import { Strategy } from 'passport-apple';
+import type { Request } from 'express';
+import { JwtService } from '@nestjs/jwt';
+import { AuthProvider } from '../enums/auth-provider.enum';
+import { ExternalProfile } from '../external-identity.service';
+
+/** The claims this app reads out of Apple's id_token. */
+interface AppleIdToken {
+  iss?: string;
+  aud?: string | string[];
+  sub?: string;
+  exp?: number;
+  email?: string;
+  email_verified?: boolean | string;
+  is_private_email?: boolean | string;
+}
+
+/**
+ * What Apple POSTs in the `user` field, and only on the FIRST authorization.
+ */
+interface AppleFirstAuthUser {
+  name?: { firstName?: string; lastName?: string };
+  email?: string;
+}
+
+const APPLE_ISSUER = 'https://appleid.apple.com';
+
+/** Apple's proxy domain. An address here is not the person's own. */
+export const APPLE_PRIVATE_RELAY_DOMAIN = '@privaterelay.appleid.com';
+
+/**
+ * Sign in with Apple.
+ *
+ * Three things differ from Google, and each one is a trap:
+ *
+ * - **The callback is a POST.** Apple uses `response_mode=form_post`, so the
+ *   redirect URI receives a form body rather than a query string. A GET route
+ *   there simply never fires.
+ * - **The client secret is a signed JWT, not a string.** `passport-apple`
+ *   generates it per token exchange from the `.p8` key (ES256, `iss` = team id,
+ *   `aud` = appleid.apple.com, 180 days), which is why there is no
+ *   APPLE_CLIENT_SECRET env key to paste and let quietly expire.
+ * - **The name and real email arrive only once**, in the `user` form field of
+ *   the first authorization. A second authorization sends neither, so anything
+ *   wanted from them has to be taken on that first callback.
+ *
+ * Decoded with JwtService rather than the `jsonwebtoken` package directly:
+ * @nestjs/jwt already wraps it and is already a dependency here, so reaching
+ * for the transitive one would mean declaring a second copy of the same library
+ * to call the same function.
+ *
+ * The id_token is read with `decode`, not `verify`, and that is deliberate
+ * rather than an oversight: `passport-apple` hands over the id_token it got
+ * from Apple's **token endpoint**, server-to-server over TLS, authenticated
+ * with the client secret. OIDC Core only requires signature verification for a
+ * token received through the browser — which is the other id_token in this
+ * flow, the one in the form body, and this code never touches it. The claims
+ * that misconfiguration gets wrong are checked below.
+ */
+@Injectable()
+export class AppleStrategy extends PassportStrategy(Strategy, 'apple') {
+  private readonly clientId: string;
+
+  constructor(
+    config: ConfigService,
+    private readonly jwt: JwtService,
+  ) {
+    const clientId = config.get<string>('APPLE_CLIENT_ID')!;
+
+    super({
+      clientID: clientId,
+      teamID: config.get<string>('APPLE_TEAM_ID')!,
+      keyID: config.get<string>('APPLE_KEY_ID')!,
+      // The .p8 contents, not a path: a file path inside a container is one
+      // more thing to mount correctly, and the key is a secret like any other.
+      privateKeyString: config.get<string>('APPLE_PRIVATE_KEY')!,
+      callbackURL: config.get<string>('APPLE_CALLBACK_URL')!,
+      // Needed for the `user` field of the first authorization, which arrives
+      // on the request body and nowhere else.
+      passReqToCallback: true,
+    });
+
+    this.clientId = clientId;
+  }
+
+  validate(
+    req: Request,
+    _accessToken: string,
+    _refreshToken: string,
+    idToken: string,
+  ): ExternalProfile {
+    const claims = this.jwt.decode<AppleIdToken | null>(idToken);
+
+    if (!claims?.sub) {
+      throw new UnauthorizedException('Apple returned no usable identity.');
+    }
+
+    // Cheap, and it catches the failures that actually happen: a Service ID
+    // that does not match the one the token was minted for, and a token from
+    // somewhere that is not Apple.
+    if (claims.iss !== APPLE_ISSUER) {
+      throw new UnauthorizedException(
+        'Apple identity token has a wrong issuer.',
+      );
+    }
+
+    const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+    if (!audiences.includes(this.clientId)) {
+      throw new UnauthorizedException(
+        'Apple identity token was issued for a different client.',
+      );
+    }
+
+    if (claims.exp !== undefined && claims.exp * 1000 <= Date.now()) {
+      throw new UnauthorizedException('Apple identity token has expired.');
+    }
+
+    // The id_token's email on a repeat authorization, the first-authorization
+    // body's email on the first one. Apple sends the latter only once, so it is
+    // preferred where both exist.
+    const email = this.firstAuthUser(req)?.email ?? claims.email ?? null;
+
+    return {
+      provider: AuthProvider.APPLE,
+      providerUserId: claims.sub,
+      email,
+      // Apple sends these as the strings "true"/"false" in the id_token, unlike
+      // Google's JSON booleans. Both spellings of yes are accepted and nothing
+      // else is, so an absent claim still reads as not verified.
+      emailVerified: isTrue(claims.email_verified),
+      emailIsProxied:
+        isTrue(claims.is_private_email) ||
+        (email?.endsWith(APPLE_PRIVATE_RELAY_DOMAIN) ?? false),
+      displayName: this.displayName(req),
+    };
+  }
+
+  /**
+   * Apple's first-authorization payload. A JSON *string* in a form field, so a
+   * malformed one is a possibility rather than a type error — and it must not
+   * take down a sign-in that is otherwise fine, since the name is decoration.
+   */
+  private firstAuthUser(req: Request): AppleFirstAuthUser | null {
+    const raw = (req.body as { user?: unknown } | undefined)?.user;
+    if (typeof raw !== 'string' || raw.length === 0) return null;
+
+    try {
+      return JSON.parse(raw) as AppleFirstAuthUser;
+    } catch {
+      return null;
+    }
+  }
+
+  private displayName(req: Request): string | null {
+    const name = this.firstAuthUser(req)?.name;
+    const full = [name?.firstName, name?.lastName]
+      .filter((part): part is string => Boolean(part))
+      .join(' ');
+
+    return full.length > 0 ? full : null;
+  }
+}
+
+/** Accepts Apple's "true" and a real boolean; everything else is a no. */
+function isTrue(value: boolean | string | undefined): boolean {
+  return value === true || value === 'true';
+}

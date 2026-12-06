@@ -6,6 +6,7 @@ import {
   ExternalIdentityService,
   ExternalProfile,
   LOCAL_ACCOUNT_UNVERIFIED,
+  PROXY_EMAIL_PASSWORD_ACCOUNT,
   UNVERIFIED_AT_PROVIDER,
 } from './external-identity.service';
 import { AuthIdentity } from './entities/auth-identity';
@@ -16,6 +17,8 @@ import { ProfileService } from '../profile/profile.service';
 import { User } from '../user/entities/user.entity';
 import { Profile } from '../profile/entities/profile.entity';
 
+const RELAY_EMAIL = 'abc123xyz@privaterelay.appleid.com';
+
 const googleProfile = (
   over: Partial<ExternalProfile> = {},
 ): ExternalProfile => ({
@@ -24,6 +27,19 @@ const googleProfile = (
   email: 'adi@example.com',
   emailVerified: true,
   displayName: 'Adi',
+  ...over,
+});
+
+/** Apple, reaching the same service through the relay-address path. */
+const appleProfile = (
+  over: Partial<ExternalProfile> = {},
+): ExternalProfile => ({
+  provider: AuthProvider.APPLE,
+  providerUserId: 'apple-sub-123',
+  email: RELAY_EMAIL,
+  emailVerified: true,
+  emailIsProxied: true,
+  displayName: 'Adi Sabag',
   ...over,
 });
 
@@ -62,6 +78,12 @@ describe('ExternalIdentityService', () => {
         if (row) row.user = users.find((u) => u.id === row.userId)!;
         return Promise.resolve(row);
       },
+      findOneBy: (where: Partial<AuthIdentity>) =>
+        Promise.resolve(
+          identities.find(
+            (i) => i.userId === where.userId && i.provider === where.provider,
+          ) ?? null,
+        ),
       create: (dto: Partial<AuthIdentity>) =>
         Object.assign(new AuthIdentity(), dto),
       save: (row: AuthIdentity) => {
@@ -213,6 +235,82 @@ describe('ExternalIdentityService', () => {
         passwordHash: null,
       });
       expect(authService.startSessionFor).toHaveBeenCalledWith(user);
+    });
+  });
+
+  describe('a proxied address (Apple s private relay)', () => {
+    const passwordIdentity = (userId: string) =>
+      Object.assign(new AuthIdentity(), {
+        id: '99',
+        userId,
+        provider: AuthProvider.PASSWORD,
+        providerUserId: null,
+        passwordHash: '$2b$10$hash',
+      });
+
+    it('refuses to link onto an account that has a password', async () => {
+      const user = verifiedUser({ email: RELAY_EMAIL });
+      users.push(user);
+      identities.push(passwordIdentity(user.id));
+      userService.findByEmail.mockResolvedValue(user);
+
+      expect(await messageOf(service.signIn(appleProfile()))).toBe(
+        PROXY_EMAIL_PASSWORD_ACCOUNT,
+      );
+      await expect(service.signIn(appleProfile())).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(
+        identities.filter((i) => i.provider === AuthProvider.APPLE),
+      ).toHaveLength(0);
+    });
+
+    it('refuses even though that account confirmed its address', async () => {
+      // This is the case the ordinary gate would wave through: confirmed, so
+      // path 2 links it. The relay address is still not the person's own, so
+      // it says nothing about who set that password.
+      const user = verifiedUser({ email: RELAY_EMAIL });
+      users.push(user);
+      identities.push(passwordIdentity(user.id));
+      userService.findByEmail.mockResolvedValue(user);
+
+      await expect(service.signIn(appleProfile())).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+    });
+
+    it('links back onto a password-less account on the same relay', async () => {
+      // Almost always an account WE created from this same relay on an earlier
+      // sign-in: the address is stable per (Apple ID, Services ID) pair.
+      const user = verifiedUser({ email: RELAY_EMAIL });
+      users.push(user);
+      userService.findByEmail.mockResolvedValue(user);
+
+      await service.signIn(appleProfile());
+
+      expect(
+        identities.filter((i) => i.provider === AuthProvider.APPLE),
+      ).toHaveLength(1);
+      expect(authService.startSessionFor).toHaveBeenCalledWith(user);
+    });
+
+    it('creates an account on a relay address like any other', async () => {
+      await service.signIn(appleProfile());
+
+      expect(users).toHaveLength(1);
+      expect(users[0].email).toBe(RELAY_EMAIL);
+      expect(identities[0].provider).toBe(AuthProvider.APPLE);
+    });
+
+    it('still refuses an unconfirmed local account first', async () => {
+      // Order matters only for which message they get; both are a 409.
+      userService.findByEmail.mockResolvedValue(
+        verifiedUser({ email: RELAY_EMAIL, emailVerifiedAt: null }),
+      );
+
+      expect(await messageOf(service.signIn(appleProfile()))).toBe(
+        LOCAL_ACCOUNT_UNVERIFIED,
+      );
     });
   });
 
