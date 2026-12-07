@@ -26,7 +26,7 @@ depends on it, and no task needs it: every rule that affects code is in this fil
 
 Node 24 LTS (`.nvmrc`) · TypeScript 5.7 (ESM `nodenext`, `strictNullChecks` on, `noImplicitAny` off)
 NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger` 11 · `bcrypt`
-· `passport-google-oauth20`
+· `passport-google-oauth20` · `passport-apple`
 · `class-transformer` +
 `class-validator` · `@nestjs/jwt` + `@nestjs/passport` + `passport-jwt` · Jest + Supertest
 · pnpm 10.33 (pinned via `packageManager`)
@@ -105,6 +105,10 @@ src/
     google-auth.controller.ts   GET /auth/google + /callback; redirects, no token in URL
     strategies/google.strategy.ts   'google' — the OAuth dance, nothing else
     guards/google-auth.guard.ts     named, so a test can override it
+    apple-auth.module.ts    DYNAMIC too; needs all four APPLE_* keys; from AppModule
+    apple-auth.controller.ts    GET /auth/apple + **POST** /callback (form_post)
+    strategies/apple.strategy.ts    'apple' — decodes the id_token, checks iss/aud/exp
+    guards/apple-auth.guard.ts      named; also drops a malformed `user` form field
     strategies/jwt.strategy.ts          'jwt' — Bearer header, access secret
     strategies/jwt-refresh.strategy.ts  'jwt-refresh' — reads the cookie, refresh secret
     guards/jwt-auth.guard.ts            the global guard; lets @Public() through
@@ -119,7 +123,8 @@ src/
                            user.service: findByEmail() returns null, never 404 — login needs that;
                            findForPasswordLogin() returns the user AND the hash, or null.
                            user.entity: NO password_hash — see auth/entities/auth-identity.ts.
-test/                      app.e2e-spec.ts and auth.e2e-spec.ts; neither needs a live DB
+test/                      one suite per flow (auth, versioning, email verification,
+                           Google, Apple); none of them needs a live DB
 Dockerfile                 two-stage image (build, then dist + prod deps only)
 docker-compose.yml         Traefik (TLS) + app + MySQL 8.4; only Traefik publishes a port
 ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron on the VPS
@@ -140,6 +145,8 @@ ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron
 | POST | `/api/v1/auth/resend-verification` | resendTo | `@Public()`; **200** whatever the address; strict budget |
 | GET | `/api/v1/auth/google` | GoogleAuthGuard | `@Public()`; 302 to Google. **Only if configured** |
 | GET | `/api/v1/auth/google/callback` | ExternalIdentityService.signIn | `@Public()`; **302** + refresh cookie; 401/409 |
+| GET | `/api/v1/auth/apple` | AppleAuthGuard | `@Public()`; 302 to Apple. **Only if configured** |
+| POST | `/api/v1/auth/apple/callback` | ExternalIdentityService.signIn | `@Public()`; a **POST**, not a GET; **302** + refresh cookie; 401/409 |
 | GET | `/api/v1/profiles/me` | ProfileService.findMine | own profile, **plus `emailVerified`** |
 | PATCH | `/api/v1/profiles/me` | update | 409 if the username is taken |
 | GET | `/api/v1/profiles/:username` | findByUsername | 404 if missing |
@@ -348,8 +355,8 @@ cycle: AuthModule already imports UserModule.
 access token and a rotating refresh cookie, identical to a password sign-in. Google's token
 is never stored or passed around: one session model, one revocation path.
 
-`ExternalIdentityService` holds every decision and is provider-agnostic, so Apple adds a
-strategy and changes nothing here. Three paths:
+`ExternalIdentityService` holds every decision and is provider-agnostic — Apple reuses it
+unchanged, which is what that shape was for. Three paths:
 
 1. **Known identity** — seen this provider subject before, sign in. It deliberately does
    *not* re-check the provider's `email_verified` here; the link was established once, and
@@ -403,6 +410,78 @@ strategy and changes nothing here. Three paths:
   from different values.
 - `GoogleAuthGuard` is a named class rather than `AuthGuard('google')` inline, because that
   call returns a new class each time and leaves nothing for `overrideGuard()` to target.
+
+## Sign in with Apple
+
+Reuses every decision above: `ExternalIdentityService` is untouched apart from the private
+relay rule, so Apple is a strategy, a guard, a controller and a dynamic module. Four things
+about Apple differ from Google, and each one is a trap.
+
+- **The callback is a `POST`.** Apple uses `response_mode=form_post`, so it submits a form
+  to the redirect URI instead of redirecting with a query string. A `GET` route there never
+  fires, and the symptom is a sign-in that dead-ends with nothing in any log.
+- **There is no `APPLE_CLIENT_SECRET`.** Apple's client secret is itself a JWT, signed
+  ES256 with the `.p8` key and valid at most six months; `passport-apple` mints one per
+  token exchange from `APPLE_PRIVATE_KEY`. A pasted secret would expire silently, so the
+  key is the config and the secret is derived.
+- **The `user` form field gives the name, and nothing identity rests on.** Apple sends it
+  exactly once, on the first authorization, with a name and an email in it — but it arrives
+  in the body the *browser* POSTs to a public callback, so it is as forgeable as any form
+  value. Reading the email from there would let anyone replay a callback with
+  `user={"email":"victim@example.com"}` attached and have it treated as an address Apple
+  vouched for, which is precisely what `ExternalIdentityService`'s linking gate trusts. So
+  the email and `email_verified` come from the id_token only, and the field is read for the
+  display name. A malformed one is ignored rather than failing the sign-in.
+  `AppleAuthGuard` drops it before passport sees it, because `passport-apple`'s
+  `authenticate` runs a bare `JSON.parse(req.body.user)` — unguarded, `user=%7B` is a 500
+  and a logged stack for a request that is merely malformed.
+- **The `state` parameter needs *two* changes to work** (`auth/oauth-state.store.ts`). The
+  cookie is `SameSite=None; Secure` rather than Google's `Lax`, because a Lax cookie is not
+  sent on a cross-site POST at all and Apple's callback is one — with `Lax` every sign-in
+  fails for a missing cookie. And `authorizationParams` is overridden to **delete** the
+  `state` passport-apple sets for itself: passport-oauth2 reads `options.state` before it
+  reaches the store, and a non-empty string there means "the caller manages state", so it
+  skips both `store()` and `verify()`. The parameter would round-trip and be checked
+  against nothing, which is the same as having none.
+- **The verify callback must take six arguments.** passport-oauth2 reads `verify.length`:
+  6 gets `(req, accessToken, refreshToken, params, profile, verified)`, anything else gets
+  the five-argument form with `params` dropped — and `params` is the slot passport-apple
+  puts the **id_token** in. At 5, `idToken` silently receives the (always empty) profile
+  and every sign-in fails with "no usable identity". Hence
+  `PassportStrategy(Strategy, 'apple', 6)`, the unused `profile` parameter on `validate`,
+  and a test that pins the arity.
+- **`email_verified` and `is_private_email` are the *strings* `"true"`/`"false"`**, not
+  Google's JSON booleans. `isTrue()` accepts either spelling of yes and nothing else, so an
+  absent or unexpected claim still fails closed.
+
+**Private relay addresses** are the one change to the shared service. With "Hide My Email",
+Apple sends `…@privaterelay.appleid.com` instead of the person's address — stable for one
+(Apple ID, Services ID) pair, which makes signing back in on it safe, but it is *not* the
+person's own address and so proves nothing about who owns an account sitting on it. So
+`ExternalProfile.emailIsProxied` (set from the claim **or** the relay domain, whichever
+says yes) refuses to link onto an account that has a `PASSWORD` identity — a 409 telling
+them to sign in with the password. Linking onto an account we created from that same relay
+earlier is still fine; it has no password.
+
+The id_token is **decoded, not signature-verified**, and that is deliberate.
+`passport-apple` hands over the id_token from Apple's *token endpoint* — server-to-server
+over TLS, authenticated with the signed client secret — and OIDC Core only requires
+verifying one received through the browser. That other id_token, the one in the form body,
+is never read. What the strategy does check is what misconfiguration actually gets wrong:
+`iss` is Apple, `aud` contains our Services ID, `exp` is in the future, and there is a
+`sub`. Decoding goes through `JwtService` rather than `jsonwebtoken` directly, so there is
+no second copy of the same library in `package.json` to keep in step.
+
+**`APPLE_CLIENT_ID` is the Services ID, not the App ID.** They look alike and only one of
+them works; the wrong one answers `invalid_client` at the token exchange.
+
+Like `GoogleAuthModule`, `AppleAuthModule` is dynamic and registers nothing unless all four
+of `APPLE_CLIENT_ID`/`TEAM_ID`/`KEY_ID`/`PRIVATE_KEY` are set — `passport-apple` cannot be
+constructed without a key, so it has to be decided before anything is instantiated. It is
+registered from `AppModule` and imports `AuthModule` for `ExternalIdentityService`, and it
+calls `loadDotEnvOnce()` first, both for the reasons set out under Google sign-in. It also
+imports `JwtModule.register({})` with no secret on purpose: decoding needs none, and giving
+it one would imply this module verifies something it does not.
 
 ## Email verification
 
@@ -502,12 +581,18 @@ purpose: signup is public, so a settable role would let anyone mint an admin, an
 `forbidNonWhitelisted` turns a client-sent `role` into a 400. It comes from the column
 default; promoting is out of band, via `pnpm set-role`.
 
-`auth_identities`: `id` · `user_id` FK→users (CASCADE) · `provider` enum (`PASSWORD`) ·
+`auth_identities`: `id` · `user_id` FK→users (CASCADE) · `provider` enum (`PASSWORD`,
+`GOOGLE`, `APPLE`) ·
 `provider_user_id` varchar(255) (null for password) · `password_hash` varchar(255) (null for
 every external provider) · `created_at`. Unique on `(user_id, provider)` — you cannot have
 two passwords — and on `(provider, provider_user_id)`, so two users cannot claim one Google
 account. The second index tolerates every password row sharing a NULL `provider_user_id`
 because **MySQL counts NULLs in a unique index as distinct from each other**.
+
+A new provider is a value appended to the **end** of that enum, which is metadata-only in
+MySQL. The `down()` of such a migration refuses to narrow the enum while rows use the value,
+because MySQL would truncate them to `''` rather than fail — and an Apple account reached
+through a private relay address has no password to fall back on.
 
 `email_verification_tokens`: `id` · `user_id` FK→users (CASCADE) · `token_hash` varchar(64)
 unique · `email` varchar(100) · `expires_at` · `used_at` (null) · `created_at`. One row per
@@ -585,7 +670,8 @@ Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NA
 `JWT_SECRET` (≥32) `JWT_EXPIRES_IN` · `JWT_REFRESH_SECRET` (≥32, **different**)
 `JWT_REFRESH_EXPIRES_IN` · `CORS_ORIGIN` (comma-separated; `credentials: true` forbids `*`)
 · optional `CLIENT_DIST`, `TRUST_PROXY`, `RESEND_API_KEY`, `MAIL_FROM`, `APP_URL`,
-`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`.
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`, `APPLE_CLIENT_ID`,
+`APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY`, `APPLE_CALLBACK_URL`.
 
 - The `DB_` prefix exists because `@nestjs/config` does **not** override variables already
   present in the environment, so an unprefixed name could lose to the OS or CI.
@@ -622,6 +708,11 @@ Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NA
   production and two in development — deriving it would work in exactly one environment.
   It must also match an authorised redirect URI in the Google console character for
   character, or Google answers `redirect_uri_mismatch`.
+- The five `APPLE_*` keys work the same way, keyed off `APPLE_CLIENT_ID`: set it and the
+  other four become required, so a half-configured Apple fails the boot naming the missing
+  key instead of registering a route that 500s. `APPLE_PRIVATE_KEY` holds the **contents**
+  of the `.p8`, not a path — a path inside a container is one more thing to mount correctly,
+  and the key is a secret like any other. Newlines go in as `\n` inside a quoted value.
 
 ## Errors
 
@@ -667,8 +758,10 @@ strings.
 Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, real tests, and
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
 Profiles, collections and beats are in with ownership checks throughout. Every route is
-versioned under `/api/v1`, and signup confirms the address by mail.
-**Current totals: `pnpm test` 189 unit, `pnpm test:e2e` 56 e2e.** Neither suite needs a live
+versioned under `/api/v1`, and signup confirms the address by mail. Credentials live in
+`auth_identities`, one row per provider, with Google and Apple sign-in on top of it —
+both unregistered, and their routes a 404, unless their keys are set.
+**Current totals: `pnpm test` 231 unit, `pnpm test:e2e` 69 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with
@@ -679,7 +772,7 @@ database backups. `DEPLOY.md` is the runbook. Deliberately **one app replica** �
 `migrationsRun` at boot and in-memory rate-limit
 counters both assume a single instance.
 
-Not done, and the obvious next steps: automated deploys; Apple sign-in.
+Not done, and the obvious next step: automated deploys.
 
 **CI** (`.github/workflows/ci.yml`) runs on every PR and every push to `main`: install,
 `lint:check`, `typecheck`, both suites, `build`. No MySQL, no `.env`. It must stay

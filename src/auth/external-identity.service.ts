@@ -26,11 +26,24 @@ export interface ExternalProfile {
   email: string | null;
   emailVerified: boolean;
   displayName: string | null;
+  /**
+   * True when `email` is a provider-issued proxy rather than the person's own
+   * address — Apple's `@privaterelay.appleid.com`. Google never sets it.
+   *
+   * It changes the linking rule: a proxy address must not be matched against an
+   * account someone created with a password. See `signIn`.
+   */
+  emailIsProxied?: boolean;
 }
 
 export const UNVERIFIED_AT_PROVIDER =
   'That account has no confirmed email address at the provider, so it cannot ' +
   'be used to sign in here.';
+
+export const PROXY_EMAIL_PASSWORD_ACCOUNT =
+  'An account already exists for that address with a password. A private ' +
+  'relay address cannot be linked to it automatically — sign in with the ' +
+  'password instead.';
 
 export const LOCAL_ACCOUNT_UNVERIFIED =
   'An account already exists for that email address, and its address has not ' +
@@ -96,6 +109,16 @@ export class ExternalIdentityService {
 
     // Path 2 — the gate.
     if (user) {
+      // A proxy address is not the person's own, so it proves nothing about who
+      // owns a password account that happens to sit on it. Apple's relay
+      // address is stable for one (Apple ID, Service ID) pair, so a collision
+      // here is almost always *us* — an account we created from this same
+      // relay on an earlier sign-in, which is safe to link back. What is not
+      // safe is attaching it to an account someone set a password on.
+      if (profile.emailIsProxied && (await this.hasPassword(user.id))) {
+        throw new ConflictException(PROXY_EMAIL_PASSWORD_ACCOUNT);
+      }
+
       if (user.emailVerifiedAt === null) {
         throw new ConflictException(LOCAL_ACCOUNT_UNVERIFIED);
       }
@@ -114,6 +137,15 @@ export class ExternalIdentityService {
 
     // Path 3.
     return this.authService.startSessionFor(await this.createUser(profile));
+  }
+
+  private async hasPassword(userId: string): Promise<boolean> {
+    const password = await this.identityRepo.findOneBy({
+      userId,
+      provider: AuthProvider.PASSWORD,
+    });
+
+    return password !== null;
   }
 
   /**
