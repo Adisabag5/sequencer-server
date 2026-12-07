@@ -454,25 +454,18 @@ rule, so a non-empty array is just as consistent with a deploy that pauses for a
 and then proceeds with nobody having approved anything. `[]` from that query means the
 gate is missing however many rules the environment has.
 
-Adding the reviewer is best done in the UI — Settings → Environments → production →
-**Required reviewers** — because it edits that one control and leaves everything else
-alone. The API can do it, but `PUT /environments/{name}` **replaces the whole
-environment**: every field absent from the body is cleared, so the obvious one-liner
-silently drops an existing wait timer and any environment-level branch restriction. Read
-both back and pass them through:
+Add the reviewer in the UI: Settings → Environments → production → **Required
+reviewers**, ticked, with yourself added. Leave **Prevent self-review** unticked — you are
+both the only reviewer and the only author, so preventing it would gate every deploy on a
+person who does not exist.
 
-```bash
-env=$(gh api repos/Adisabag5/sequencer-server/environments/production)
-gh api --method PUT repos/Adisabag5/sequencer-server/environments/production --input - <<JSON
-{"wait_timer": $(printf '%s' "$env" | jq '[.protection_rules[] | select(.type=="wait_timer") | .wait_timer] | first // 0'),
- "prevent_self_review": false,
- "reviewers": [{"type":"User","id":$(gh api user --jq .id)}],
- "deployment_branch_policy": $(printf '%s' "$env" | jq -c '.deployment_branch_policy')}
-JSON
-```
-
-`prevent_self_review` has to be `false` here: you are both the only reviewer and the only
-author, so preventing it would gate every deploy on a person who does not exist.
+There is deliberately no `gh api` one-liner here. `PUT /environments/{name}` replaces the
+whole environment rather than patching it, and every control lives in that one body: the
+reviewer list, `prevent_self_review`, the wait timer, the branch policy. A command short
+enough to paste is therefore a command that silently drops whichever of them it does not
+mention — it can remove a reviewer, re-allow self-approval, or clear a branch restriction
+while appearing to do nothing but add somebody. These are the controls that gate
+production, and the UI edits them one at a time, which is the whole reason to prefer it.
 
 That key is the real cost of this shape, and it does not go away by building elsewhere:
 GitHub holds something that can reach the box. Scope it as far down as it will go — its
