@@ -44,6 +44,7 @@ NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger`
 | typecheck everything | `pnpm typecheck` (or `npx tsc --noEmit`; `pnpm build` skips `*.spec.ts`) |
 | scaffold | `nest g resource <name>` |
 | promote/demote a user | `pnpm set-role <email> <ADMIN\|USER>` |
+| move dev password hashes into `auth_identities` | `pnpm backfill-identities` — **once, before the first `start:dev`** after the identities change |
 | run pending migrations | `pnpm migration:run` |
 | list migration state | `pnpm migration:show` |
 | undo the last migration | `pnpm migration:revert` |
@@ -85,6 +86,8 @@ src/
     dto/page-meta.dto.ts               the documented `meta`; implements PageMeta
     decorators/api-paginated-response.decorator.ts   documents {items, meta}
   scripts/set-role.ts      promote/demote out of band; app context, no HTTP listener
+  scripts/backfill-password-identities.ts   runs the identities migration's up() against a
+                           dev database, which migrations do not manage
   mail/                    MailService — Resend over fetch; a logged NO-OP without an
                            API key, which is what lets signup send mail in tests
   auth/                    module, controller, service, dto/, entities/, plus:
@@ -164,11 +167,22 @@ OpenAPI document lists only those paths (`dropAliasPaths` in `config/swagger.ts`
 documenting all 20 endpoints twice is worse than not documenting them.
 
 `API_VERSION` lives next to `API_PREFIX` for the same reason the prefix is there at all:
-the cookie's `Path` is now `/api/v1/auth`, so the version is half of that path. One
-consequence worth remembering rather than rediscovering — **moving the cookie's `Path`
-signs out every live session once**, because a cookie at the old path is sent on nothing
-the app calls. The alternative, scoping it to `/api`, would ship the refresh token on every
-API request, which is exactly what the narrow `Path` exists to prevent.
+the version is half of the refresh cookie's `Path`.
+
+**The cookie's `Path` follows the request, and this is load-bearing** (`auth/cookies.ts`).
+A cookie's `Path` is matched by prefix against the request path and knows nothing about the
+unversioned alias, so one pinned to `/api/v1/auth` is sent on *nothing* a client calling
+`/api/auth/*` ever requests. That client is the deployed Pulse, and the alias exists
+precisely so it keeps working — a fixed path would have left it refreshing with no cookie,
+which reads as a dead session rather than a misplaced one. So a sign-in through
+`/api/v1/auth/signin` is scoped to `/api/v1/auth` and one through the alias to `/api/auth`,
+each reaching exactly the routes that client calls. Sign-out clears **both**, because a
+session may have been started on either and a leftover cookie names a revoked token.
+
+The alternative, one cookie scoped to `/api`, would ship the refresh token on every API
+request — exactly what the narrow `Path` exists to prevent. Nothing is decided from
+`req.path` here: by the time a controller runs, Nest has stripped the prefix and the
+version, so both aliases look alike and only `originalUrl` can tell them apart.
 
 `GET /api/health` is reached unversioned on purpose: monitoring points at a fixed URL, and
 a checker that followed the version would break on the day v2 lands. `GET /api/docs` is not
@@ -311,6 +325,15 @@ Google-only account), and an identity with no hash. Signin must no more distingu
 than it distinguishes a wrong password — otherwise it answers "does this person sign in with
 Google?" to anyone who asks.
 
+The password identity is written with **one upsert**, never read-then-insert:
+`(user_id, provider)` is unique, so two first-time password writes racing would both see no
+row, both insert, and the loser would get a duplicate-key 500 instead of a password change.
+`UserService.update` runs the account row and the credential in **one transaction** for the
+same kind of reason — separately, a failed password write left the address changed and its
+verification cleared on a request that reported failure. The bcrypt hash is computed *before*
+the transaction opens: 10 rounds is ~100ms of deliberate CPU, and spending it with a row
+locked buys nothing.
+
 `UserService` owns the password identity (`setPassword`, and creating it inside `create`'s
 transaction), and `AuthIdentity` is registered with `TypeOrmModule.forFeature` in
 **UserModule** rather than only AuthModule. Reaching for AuthModule instead would be a
@@ -364,6 +387,17 @@ the explicit call. Blocking is safer and worse to use, and it is not what the ve
 is *for*: the point is to have a provable address before a Google or Apple identity is
 linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
 
+- **The token is bound to the address it was mailed to**, not just to the user row. Without
+  that, a link outstanding while the address changes — an admin edit through
+  `PATCH /user/:id` — would confirm the **new** address, which nobody proved. That is the
+  same bypass `UserService.update` clears `email_verified_at` to close, approached from the
+  other side, so redemption requires the account to still have `email_verification_tokens.email`
+  (compared case-insensitively). A mismatch is the same generic 400 as everything else.
+- **Redeeming and confirming are one transaction, and the claim is conditional.**
+  `used_at IS NULL` is part of the `UPDATE`, so of two clicks arriving together exactly one
+  updates a row — checking `usedAt` in JavaScript first would let both through. And a
+  failure between burning the token and setting `email_verified_at` rolls both back, rather
+  than spending the link and leaving the address unconfirmed with nothing to retry with.
 - **The token is a row, not a JWT** (`email_verification_tokens`), the same shape as
   `refresh_tokens` and for the same reason: a link sitting in a mailbox is a bearer
   credential. Only a sha256 hash is stored, `used_at` makes it single-use, and it expires
@@ -384,6 +418,12 @@ linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
   it runs, and a 500 would tell someone they have no account when they do.
 - Sent through `fetch`, not the `resend` SDK. One HTTP POST does not need a dependency, and
   this way the whole protocol is readable in `mail.service.ts`.
+- **Every send carries a 5s deadline** (`AbortSignal.timeout`). `fetch` has no default
+  timeout, and signup awaits this call *after* committing the account: a provider that
+  accepts the connection and then says nothing would leave someone waiting on a response
+  for an account that already exists, and they would assume signup failed and try again. A
+  missed deadline is logged as itself — not as "could not reach Resend" — and costs
+  nothing but a resend.
 
 Login rules that look wrong but aren't: `findByEmail` returns `null` instead of throwing
 404, and both "unknown email" and "wrong password" return the **same** generic 401.
@@ -445,7 +485,9 @@ account. The second index tolerates every password row sharing a NULL `provider_
 because **MySQL counts NULLs in a unique index as distinct from each other**.
 
 `email_verification_tokens`: `id` · `user_id` FK→users (CASCADE) · `token_hash` varchar(64)
-unique · `expires_at` · `used_at` (null) · `created_at`. One row per link ever mailed.
+unique · `email` varchar(100) · `expires_at` · `used_at` (null) · `created_at`. One row per
+link ever mailed. `email` is the address the link was sent to, and redemption requires the
+account to still have it — a token proves something about an address, not about a row.
 
 `profiles`: `id` · `user_id` unique FK→users (CASCADE) · `username` unique varchar(30),
 lowercase/digits/underscore · `display_name` · `bio` (280, null) · `avatar_url` (null) ·
@@ -485,6 +527,24 @@ caller's id and throws `ForbiddenException` on someone else's row.
 3. **A beat belongs to exactly one collection** (`collection_id`, nullable while unfiled).
    No join table, no multi-collection membership.
 4. **Pagination** is `{items, meta}`; the frontend is built against it.
+**Development databases need one manual step for this change.** `synchronize: true` rewrites
+the schema to match the entities on every boot, and `users.password_hash` is no longer on the
+entity — so the first `pnpm start:dev` after pulling it would **drop that column, and the
+hashes with it**, before anything copied them. The accounts survive and their passwords do
+not, and the symptom is a correct password being refused with nothing in the log. So:
+`pnpm backfill-identities` once, first. It runs the migration's own `up()` rather than a
+second copy of the SQL, so there is one definition of the move; it is safe to run twice and
+finds nothing to do on a database that was migrated properly. Production needs none of this
+— `migrationsRun: true` applies the same migration at boot and records it.
+
+**That migration is written to be resumable**, which is not optional on MySQL: DDL commits as
+it goes, so a `CREATE TABLE` is not undone by a later failure whatever transaction the runner
+thinks it holds. Interrupted halfway, a retry would otherwise die on `table already exists`
+with the hashes still in a column the entity no longer maps. The table is created only if
+absent, the FK added only if absent, the backfill skips users that already have an identity,
+and whether `users.password_hash` still exists is what tells it how far the last attempt got.
+The expensive half — copying hashes — is never repeated.
+
 5. **Credentials live in `auth_identities`**, with password as one provider among several.
    Not a nullable `password_hash` on `users`: that makes "has no password" and "row not
    written yet" the same state, and there is nowhere to put a provider's subject id.

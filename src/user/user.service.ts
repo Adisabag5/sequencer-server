@@ -12,7 +12,7 @@ import { AuthProvider } from '../auth/enums/auth-provider.enum';
 import { ProfileService } from '../profile/profile.service';
 import { PaginationQueryDto } from '../common/dto/pagination-query.dto';
 import { paginate, Paginated } from '../common/pagination';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 
 @Injectable()
@@ -109,11 +109,24 @@ export class UserService {
       user.emailVerifiedAt = null;
     }
 
-    const saved = await this.userRepo.save(user);
+    // Hashed before the transaction opens, not inside it. bcrypt at 10 rounds
+    // is deliberately ~100ms of CPU, and spending it with a row locked is lock
+    // time bought for nothing.
+    const passwordHash = password ? await bcrypt.hash(password, 10) : null;
 
-    if (password) await this.setPassword(user.id, password);
+    // One transaction, because the account row and the credential are one
+    // change. Separately, a password write that failed left the email change
+    // committed — and a request that reported failure had in fact changed the
+    // address, cleared its verification, and kept the old password.
+    return this.dataSource.transaction(async (manager) => {
+      const saved = await manager.save(user);
 
-    return saved;
+      if (passwordHash) {
+        await this.writePasswordIdentity(manager, user.id, passwordHash);
+      }
+
+      return saved;
+    });
   }
 
   /**
@@ -121,26 +134,37 @@ export class UserService {
    * none — which is how a Google-only account later gains a password.
    */
   async setPassword(userId: string, password: string): Promise<void> {
-    const passwordHash = await bcrypt.hash(password, 10);
-    const existing = await this.identityRepo.findOneBy({
+    await this.writePasswordIdentity(
+      this.identityRepo.manager,
       userId,
-      provider: AuthProvider.PASSWORD,
-    });
+      await bcrypt.hash(password, 10),
+    );
+  }
 
-    if (existing) {
-      existing.passwordHash = passwordHash;
-      await this.identityRepo.save(existing);
-
-      return;
-    }
-
-    await this.identityRepo.save(
-      this.identityRepo.create({
+  /**
+   * One upsert, not read-then-insert.
+   *
+   * `(user_id, provider)` is a unique index, so two first-time password writes
+   * racing — an account gaining a password while an admin sets one — would both
+   * see no row and both insert, and the loser got a duplicate-key error
+   * surfacing as a 500 instead of a password change. `INSERT ... ON DUPLICATE
+   * KEY UPDATE` is decided by the database, which is the only place that can
+   * decide it.
+   */
+  private async writePasswordIdentity(
+    manager: EntityManager,
+    userId: string,
+    passwordHash: string,
+  ): Promise<void> {
+    await manager.upsert(
+      AuthIdentity,
+      {
         userId,
         provider: AuthProvider.PASSWORD,
         providerUserId: null,
         passwordHash,
-      }),
+      },
+      ['userId', 'provider'],
     );
   }
 

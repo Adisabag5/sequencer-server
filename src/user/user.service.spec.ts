@@ -20,15 +20,18 @@ describe('UserService', () => {
     delete: jest.Mock;
   };
 
-  let manager: { create: jest.Mock; save: jest.Mock };
+  let manager: { create: jest.Mock; save: jest.Mock; upsert: jest.Mock };
   let profileService: { createForUser: jest.Mock };
   let identityRepo: {
     findOneBy: jest.Mock;
     create: jest.Mock;
     save: jest.Mock;
+    manager: { upsert: jest.Mock };
   };
   /** Everything handed to a save(), in order, so a test can read it back. */
   let saved: unknown[];
+  /** Every upserted identity, in order. */
+  let upserted: Record<string, unknown>[];
 
   const existingUser = (): User =>
     Object.assign(new User(), {
@@ -61,6 +64,7 @@ describe('UserService', () => {
     };
 
     saved = [];
+    upserted = [];
     manager = {
       create: jest.fn(
         (entity: unknown, dto: Record<string, unknown>): unknown =>
@@ -74,6 +78,13 @@ describe('UserService', () => {
         saved.push(entity);
         return Promise.resolve(entity);
       }),
+      // Stands in for INSERT ... ON DUPLICATE KEY UPDATE: whether a row is
+      // there is the database's business, so the fake records the write and
+      // does not branch on it either.
+      upsert: jest.fn((entity: unknown, values: Record<string, unknown>) => {
+        upserted.push(values);
+        return Promise.resolve({ identifiers: [], generatedMaps: [], raw: {} });
+      }),
     };
     identityRepo = {
       findOneBy: jest.fn().mockResolvedValue(null),
@@ -84,6 +95,17 @@ describe('UserService', () => {
         saved.push(row);
         return Promise.resolve(row);
       }),
+      // setPassword goes through the repository's own manager.
+      manager: {
+        upsert: jest.fn((entity: unknown, values: Record<string, unknown>) => {
+          upserted.push(values);
+          return Promise.resolve({
+            identifiers: [],
+            generatedMaps: [],
+            raw: {},
+          });
+        }),
+      },
     };
     profileService = { createForUser: jest.fn().mockResolvedValue({}) };
 
@@ -213,35 +235,60 @@ describe('UserService', () => {
       expect(repo.save).not.toHaveBeenCalled();
     });
 
-    it('re-hashes a new password onto the existing identity', async () => {
+    it('writes a new password hash, never the password', async () => {
       repo.findOneBy.mockResolvedValue(existingUser());
-      const identity = passwordIdentity();
-      identityRepo.findOneBy.mockResolvedValue(identity);
+      identityRepo.findOneBy.mockResolvedValue(passwordIdentity());
 
       await service.update('1', { password: 'brand-new-pass' });
 
-      expect(identity.passwordHash).not.toBe('brand-new-pass');
-      expect(identity.passwordHash).not.toBe('stored-hash');
-      expect(
-        await bcrypt.compare('brand-new-pass', identity.passwordHash!),
-      ).toBe(true);
-      expect(identityRepo.save).toHaveBeenCalledWith(identity);
+      expect(upserted).toHaveLength(1);
+      const hash = upserted[0].passwordHash as string;
+      expect(hash).not.toBe('brand-new-pass');
+      expect(hash).not.toBe('stored-hash');
+      expect(await bcrypt.compare('brand-new-pass', hash)).toBe(true);
     });
 
-    it('creates a password identity for an account that had none', async () => {
+    it('writes the identity through ONE upsert, whether or not it exists', async () => {
       repo.findOneBy.mockResolvedValue(existingUser());
+      // No row, which used to mean a separate INSERT path. Two of those
+      // racing both saw nothing and both inserted, and the loser got a
+      // duplicate-key 500 instead of a password change.
       identityRepo.findOneBy.mockResolvedValue(null);
 
       await service.update('1', { password: 'first-password' });
 
-      const created = saved.find(
-        (row): row is AuthIdentity => row instanceof AuthIdentity,
-      )!;
-      expect(created.provider).toBe(AuthProvider.PASSWORD);
-      expect(created.userId).toBe('1');
+      expect(manager.upsert).toHaveBeenCalledTimes(1);
+      expect(upserted[0]).toMatchObject({
+        userId: '1',
+        provider: AuthProvider.PASSWORD,
+        providerUserId: null,
+      });
       expect(
-        await bcrypt.compare('first-password', created.passwordHash!),
+        await bcrypt.compare(
+          'first-password',
+          upserted[0].passwordHash as string,
+        ),
       ).toBe(true);
+      // Nothing read first: the database decides whether this is an insert.
+      expect(identityRepo.findOneBy).not.toHaveBeenCalled();
+    });
+
+    it('changes the address and the password in one transaction', async () => {
+      repo.findOneBy
+        .mockResolvedValueOnce(existingUser())
+        .mockResolvedValueOnce(null);
+
+      await service.update('1', {
+        email: 'new@example.com',
+        password: 'brand-new-pass',
+      });
+
+      // Both writes go through the transaction's manager. Separately, a failed
+      // password write left the address changed and its verification cleared
+      // on a request that reported failure.
+      expect(manager.save).toHaveBeenCalledTimes(1);
+      expect(manager.upsert).toHaveBeenCalledTimes(1);
+      expect(repo.save).not.toHaveBeenCalled();
     });
 
     it('clears email_verified_at when the address changes', async () => {

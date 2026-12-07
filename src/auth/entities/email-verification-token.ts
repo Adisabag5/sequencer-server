@@ -38,6 +38,21 @@ export class EmailVerificationToken {
   @Column({ name: 'token_hash', length: 64 })
   tokenHash!: string;
 
+  /**
+   * The address this link was mailed to, and what redemption checks the
+   * account still has.
+   *
+   * Without it the token proves only "someone clicked a link we sent to this
+   * *user*", which is not the claim being made. Change the address on an
+   * account with a link outstanding — an admin edit through
+   * `PATCH /user/:id`, say — and clicking the old link would mark the NEW
+   * address confirmed, for an address nobody ever proved. That is the exact
+   * takeover path verification exists to close, so the proof is bound to the
+   * address it was made about rather than to the row it was made for.
+   */
+  @Column({ name: 'email', length: 100 })
+  email!: string;
+
   @Column({ name: 'expires_at', type: 'datetime' })
   expiresAt!: Date;
 

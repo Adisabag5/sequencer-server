@@ -66,7 +66,7 @@ export class GoogleAuthController {
   ): Promise<void> {
     const session = await this.externalIdentity.signIn(req.user);
 
-    sendRefreshCookie(res, this.config, session);
+    sendRefreshCookie(req, res, this.config, session);
 
     // Redirect with the refresh cookie and *no access token in the URL*.
     //

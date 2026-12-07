@@ -5,6 +5,8 @@ import {
   ExecutionContext,
   INestApplication,
   ValidationPipe,
+  VersioningType,
+  VERSION_NEUTRAL,
 } from '@nestjs/common';
 import { APP_GUARD, Reflector } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
@@ -32,7 +34,11 @@ import { UserService } from './../src/user/user.service';
 import { User } from './../src/user/entities/user.entity';
 import { ProfileService } from './../src/profile/profile.service';
 import { Profile } from './../src/profile/entities/profile.entity';
-import { API_VERSIONED_PREFIX } from './../src/config/api-prefix';
+import {
+  API_PREFIX,
+  API_VERSION,
+  API_VERSIONED_PREFIX,
+} from './../src/config/api-prefix';
 
 const ACCESS_SECRET = 'access-secret-at-least-32-characters!!!';
 
@@ -58,7 +64,7 @@ describe('Google sign-in (e2e)', () => {
   let identities: AuthIdentity[];
   let googleProfile: ExternalProfile;
 
-  const CALLBACK = '/auth/google/callback';
+  const CALLBACK = `/${API_VERSIONED_PREFIX}/auth/google/callback`;
 
   beforeEach(async () => {
     users = [];
@@ -221,6 +227,13 @@ describe('Google sign-in (e2e)', () => {
       .compile();
 
     app = moduleFixture.createNestApplication();
+    // Like main.ts, so the refresh cookie's Path is decided from a real
+    // request path rather than from a route with no prefix on it.
+    app.setGlobalPrefix(API_PREFIX);
+    app.enableVersioning({
+      type: VersioningType.URI,
+      defaultVersion: [API_VERSION, VERSION_NEUTRAL],
+    });
     app.use(cookieParser());
     app.useGlobalPipes(
       new ValidationPipe({
@@ -302,7 +315,7 @@ describe('Google sign-in (e2e)', () => {
   describe('linking to an existing password account', () => {
     const signupWith = (email: string) =>
       request(app.getHttpServer())
-        .post('/auth/signup')
+        .post(`/${API_VERSIONED_PREFIX}/auth/signup`)
         .send({ email, password: 'password123' })
         .expect(201);
 
