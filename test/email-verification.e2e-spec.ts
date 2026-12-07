@@ -20,6 +20,7 @@ import { RefreshToken } from './../src/auth/entities/refresh-token';
 import { JwtStrategy } from './../src/auth/strategies/jwt.strategy';
 import { JwtAuthGuard } from './../src/auth/guards/jwt-auth.guard';
 import { UserService } from './../src/user/user.service';
+import { INVALID_TOKEN } from './../src/auth/email-verification.service';
 import { User } from './../src/user/entities/user.entity';
 import { ProfileController } from './../src/profile/profile.controller';
 import { ProfileService } from './../src/profile/profile.service';
@@ -144,12 +145,46 @@ describe('Email verification (e2e)', () => {
     const manager = {
       findOneBy: (_entity: unknown, where: Partial<Profile>) =>
         Promise.resolve(profiles.find((p) => match(p, where)) ?? null),
-      create: (_entity: unknown, dto: Partial<User & Profile>) =>
-        dto.email !== undefined
+      create: (entity: unknown, dto: Record<string, unknown>) =>
+        entity === User
           ? Object.assign(new User(), dto)
           : Object.assign(new Profile(), dto),
       save: (row: User | Profile) =>
         row instanceof User ? userRepo.save(row) : profileRepo.save(row),
+
+      // Redemption runs inside a transaction now, so the manager has to serve
+      // the reads and the conditional claim as well as the writes.
+      findOne: (
+        entity: unknown,
+        { where }: { where: Record<string, string> },
+      ) =>
+        entity === EmailVerificationToken
+          ? Promise.resolve(
+              verificationTokens.find((r) => r.tokenHash === where.tokenHash) ??
+                null,
+            )
+          : Promise.resolve(users.find((u) => u.id === where.id) ?? null),
+
+      update: (
+        entity: unknown,
+        criteria: Record<string, unknown>,
+        patch: Record<string, unknown>,
+      ) => {
+        // A criteria carrying `usedAt` is the `used_at IS NULL` claim: a row
+        // already burned must not match, or two clicks both succeed.
+        const matched =
+          entity === EmailVerificationToken
+            ? verificationTokens.filter(
+                (r) =>
+                  r.tokenHash === criteria.tokenHash &&
+                  !('usedAt' in criteria && r.usedAt !== null),
+              )
+            : users.filter((u) => u.id === criteria.id);
+
+        for (const row of matched) Object.assign(row, patch);
+
+        return Promise.resolve({ affected: matched.length });
+      },
     };
 
     const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -266,6 +301,30 @@ describe('Email verification (e2e)', () => {
         'confirmed',
       );
       expect(users[0].emailVerifiedAt).toBeInstanceOf(Date);
+    });
+
+    it('cannot confirm an address the account no longer has', async () => {
+      await signup().expect(201);
+      const linkForTheOldAddress = mailedToken();
+
+      // The real path, not a poked row: UserService.update is what an admin
+      // edit through PATCH /user/:id calls, and it clears email_verified_at.
+      await app.get(UserService).update(users[0].id, {
+        email: 'someone-else@example.com',
+      });
+
+      const response = await request(app.getHttpServer())
+        .post('/auth/verify-email')
+        .send({ token: linkForTheOldAddress })
+        .expect(400);
+
+      // Without the address on the token this would confirm the NEW address
+      // off a link that proves only the old one — which is the two-step
+      // bypass of the whole feature.
+      expect((response.body as { message: string }).message).toBe(
+        INVALID_TOKEN,
+      );
+      expect(users[0].emailVerifiedAt).toBeNull();
     });
 
     it('is public — no access token needed, because the link comes from a mailbox', async () => {

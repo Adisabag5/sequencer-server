@@ -312,6 +312,17 @@ the explicit call. Blocking is safer and worse to use, and it is not what the ve
 is *for*: the point is to have a provable address before a Google or Apple identity is
 linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
 
+- **The token is bound to the address it was mailed to**, not just to the user row. Without
+  that, a link outstanding while the address changes — an admin edit through
+  `PATCH /user/:id` — would confirm the **new** address, which nobody proved. That is the
+  same bypass `UserService.update` clears `email_verified_at` to close, approached from the
+  other side, so redemption requires the account to still have `email_verification_tokens.email`
+  (compared case-insensitively). A mismatch is the same generic 400 as everything else.
+- **Redeeming and confirming are one transaction, and the claim is conditional.**
+  `used_at IS NULL` is part of the `UPDATE`, so of two clicks arriving together exactly one
+  updates a row — checking `usedAt` in JavaScript first would let both through. And a
+  failure between burning the token and setting `email_verified_at` rolls both back, rather
+  than spending the link and leaving the address unconfirmed with nothing to retry with.
 - **The token is a row, not a JWT** (`email_verification_tokens`), the same shape as
   `refresh_tokens` and for the same reason: a link sitting in a mailbox is a bearer
   credential. Only a sha256 hash is stored, `used_at` makes it single-use, and it expires
@@ -332,6 +343,12 @@ linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
   it runs, and a 500 would tell someone they have no account when they do.
 - Sent through `fetch`, not the `resend` SDK. One HTTP POST does not need a dependency, and
   this way the whole protocol is readable in `mail.service.ts`.
+- **Every send carries a 5s deadline** (`AbortSignal.timeout`). `fetch` has no default
+  timeout, and signup awaits this call *after* committing the account: a provider that
+  accepts the connection and then says nothing would leave someone waiting on a response
+  for an account that already exists, and they would assume signup failed and try again. A
+  missed deadline is logged as itself — not as "could not reach Resend" — and costs
+  nothing but a resend.
 
 Login rules that look wrong but aren't: `findByEmail` returns `null` instead of throwing
 404, and both "unknown email" and "wrong password" return the **same** generic 401.
@@ -382,7 +399,9 @@ purpose: signup is public, so a settable role would let anyone mint an admin, an
 default; promoting is out of band, via `pnpm set-role`.
 
 `email_verification_tokens`: `id` · `user_id` FK→users (CASCADE) · `token_hash` varchar(64)
-unique · `expires_at` · `used_at` (null) · `created_at`. One row per link ever mailed.
+unique · `email` varchar(100) · `expires_at` · `used_at` (null) · `created_at`. One row per
+link ever mailed. `email` is the address the link was sent to, and redemption requires the
+account to still have it — a token proves something about an address, not about a row.
 
 `profiles`: `id` · `user_id` unique FK→users (CASCADE) · `username` unique varchar(30),
 lowercase/digits/underscore · `display_name` · `bio` (280, null) · `avatar_url` (null) ·
