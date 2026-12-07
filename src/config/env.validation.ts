@@ -1,13 +1,16 @@
 import { plainToInstance } from 'class-transformer';
 import {
+  IsEmail,
   IsEnum,
   IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
+  IsUrl,
   MinLength,
   Max,
   Min,
+  ValidateIf,
   validateSync,
 } from 'class-validator';
 
@@ -81,6 +84,36 @@ export class EnvironmentVariables {
   @IsString()
   @IsNotEmpty()
   CLIENT_DIST?: string;
+
+  /**
+   * Resend's API key, and the switch that decides whether mail actually leaves.
+   *
+   * Optional on purpose: unset, MailService logs what it would have sent and
+   * returns. Every dev machine and both test suites run that way, which is
+   * what keeps signup — which sends a verification mail — from depending on a
+   * network and a paid account.
+   */
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  RESEND_API_KEY?: string;
+
+  /**
+   * The From address, and APP_URL the origin a verification link points at.
+   *
+   * Both are only *conditionally* optional: required the moment
+   * RESEND_API_KEY is set, because mail that leaves with no From is rejected
+   * by the provider and a link with no origin is unclickable. Validating them
+   * together is the difference between failing at boot and discovering it from
+   * the first person who cannot confirm their address.
+   */
+  @ValidateIf((env: EnvironmentVariables) => env.RESEND_API_KEY !== undefined)
+  @IsEmail()
+  MAIL_FROM?: string;
+
+  @ValidateIf((env: EnvironmentVariables) => env.RESEND_API_KEY !== undefined)
+  @IsUrl({ require_tld: false, require_protocol: true })
+  APP_URL?: string;
 
   /**
    * How many reverse proxies sit in front of the app — 1 behind the nginx in

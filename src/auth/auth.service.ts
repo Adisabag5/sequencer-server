@@ -9,6 +9,7 @@ import { UserService } from '../user/user.service';
 import { CreateUserDto } from '../user/dto/create-user.dto';
 import { User } from '../user/entities/user.entity';
 import { RefreshToken, RevokeReason } from './entities/refresh-token';
+import { EmailVerificationService } from './email-verification.service';
 
 export interface AuthResponse {
   access_token: string;
@@ -28,6 +29,7 @@ export class AuthService {
     private readonly config: ConfigService,
     @InjectRepository(RefreshToken)
     private readonly refreshRepo: Repository<RefreshToken>,
+    private readonly emailVerification: EmailVerificationService,
   ) {}
 
   async signIn(email: string, password: string): Promise<AuthSession> {
@@ -43,6 +45,12 @@ export class AuthService {
 
   async signup(createUserDto: CreateUserDto): Promise<AuthSession> {
     const user = await this.userService.create(createUserDto);
+
+    // Awaited, but it cannot fail the signup: sendTo swallows its own errors,
+    // because the account already exists at this point and answering 500 would
+    // tell the caller they have no account when they do. The address is left
+    // unconfirmed and a resend is one request away.
+    await this.emailVerification.sendTo(user);
 
     return this.startSession(user);
   }

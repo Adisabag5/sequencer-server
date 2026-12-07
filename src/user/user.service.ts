@@ -32,7 +32,7 @@ export class UserService {
 
     return this.dataSource.transaction(async (manager) => {
       const user = await manager.save(
-        manager.create(User, { email, passwordHash }),
+        manager.create(User, { email, passwordHash, emailVerifiedAt: null }),
       );
       await this.profileService.createForUser(manager, user.id, user.email);
 
@@ -63,11 +63,25 @@ export class UserService {
       const existing = await this.userRepo.findOneBy({ email });
       if (existing) throw new ConflictException('Email already registered');
       user.email = email;
+      // A changed address is an unconfirmed address. Without this line the
+      // verification is trivially bypassed: confirm an address you own, then
+      // change it to the one you want, and the account reads as verified for
+      // an address nobody proved. That is the exact takeover path verification
+      // exists to close, so the reset belongs next to the assignment.
+      user.emailVerifiedAt = null;
     }
 
     if (password) user.passwordHash = await bcrypt.hash(password, 10);
 
     return this.userRepo.save(user);
+  }
+
+  /**
+   * Marks the account's address confirmed. Idempotent: clicking a link twice is
+   * refused by the token, not here, and re-confirming is harmless either way.
+   */
+  async markEmailVerified(id: string): Promise<void> {
+    await this.userRepo.update({ id }, { emailVerifiedAt: new Date() });
   }
 
   async remove(id: string) {

@@ -31,6 +31,7 @@ import {
   API_VERSION,
   API_VERSIONED_PREFIX,
 } from './../src/config/api-prefix';
+import { EmailVerificationService } from './../src/auth/email-verification.service';
 
 /** The versioned auth prefix every request below goes through. */
 const AUTH = `/${API_VERSIONED_PREFIX}/auth`;
@@ -190,6 +191,16 @@ describe('Auth + refresh (e2e)', () => {
           useValue: fakes.refreshRepo,
         },
         { provide: APP_GUARD, useClass: JwtAuthGuard },
+        // Stubbed here on purpose: this suite is about sessions, and the
+        // verification flow has its own (email-verification.e2e-spec.ts).
+        {
+          provide: EmailVerificationService,
+          useValue: {
+            sendTo: () => Promise.resolve(),
+            verify: () => Promise.resolve({ message: 'ok' }),
+            resendTo: () => Promise.resolve({ message: 'ok' }),
+          },
+        },
       ],
     }).compile();
 

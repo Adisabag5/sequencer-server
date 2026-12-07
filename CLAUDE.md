@@ -74,6 +74,7 @@ src/
     data-source.ts         for the TypeORM CLI only — the app uses forRootAsync
     throttle.ts            the default budget and the strict auth one
     payload.ts             the beat data cap and the JSON body limit, which must agree
+    verification.ts        the verification token's size and 24h lifetime
     cors.ts                loopback only when NODE_ENV is development or test
     swagger.ts             DOCS_PATH + the Bearer/cookie schemes; dev and test only
   common/
@@ -83,9 +84,13 @@ src/
     dto/page-meta.dto.ts               the documented `meta`; implements PageMeta
     decorators/api-paginated-response.decorator.ts   documents {items, meta}
   scripts/set-role.ts      promote/demote out of band; app context, no HTTP listener
+  mail/                    MailService — Resend over fetch; a logged NO-OP without an
+                           API key, which is what lets signup send mail in tests
   auth/                    module, controller, service, dto/, entities/, plus:
     cookies.ts             REFRESH_COOKIE name + httpOnly/SameSite/Path options
+    email-verification.service.ts   issues/redeems the confirmation links
     entities/refresh-token.ts   one row per session; sha256 hash, expiry, revoked_at/reason
+    entities/email-verification-token.ts   same shape; sha256 hash, expiry, used_at
     strategies/jwt.strategy.ts          'jwt' — Bearer header, access secret
     strategies/jwt-refresh.strategy.ts  'jwt-refresh' — reads the cookie, refresh secret
     guards/jwt-auth.guard.ts            the global guard; lets @Public() through
@@ -93,6 +98,7 @@ src/
     decorators/           @Public(), @CurrentUser() -> {id,email,role}
     enums/roles.enum.ts   Role.ADMIN / Role.USER
   profile/                 entity: 1:1 User, unique username. Service allocates the username.
+                           findMine() attaches emailVerified; findByUserId() does not.
   collection/              entity: unique (user_id, name). Every method scoped by userId.
   beat/                    entity: json `data`. Service checks ownership, data.version, size.
   user/                    the DB-backed "learn persistence" module.
@@ -115,7 +121,9 @@ ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron
 | POST | `/api/v1/auth/signin` | AuthService.signIn | `@Public()`; **200** (nothing created); 401 on bad credentials |
 | POST | `/api/v1/auth/refresh` | AuthService.refresh | `@Public()` + `JwtRefreshGuard`; **200**; rotates the cookie |
 | POST | `/api/v1/auth/signout` | AuthService.signOut | cookie-authenticated; revokes **this** session only |
-| GET | `/api/v1/profiles/me` | ProfileService.findByUserId | own profile |
+| POST | `/api/v1/auth/verify-email` | EmailVerificationService.verify | `@Public()`; **200**; one 400 for unknown/expired/used |
+| POST | `/api/v1/auth/resend-verification` | resendTo | `@Public()`; **200** whatever the address; strict budget |
+| GET | `/api/v1/profiles/me` | ProfileService.findMine | own profile, **plus `emailVerified`** |
 | PATCH | `/api/v1/profiles/me` | update | 409 if the username is taken |
 | GET | `/api/v1/profiles/:username` | findByUsername | 404 if missing |
 | POST | `/api/v1/collections` | CollectionService.create | 409 on a duplicate name for that user |
@@ -247,8 +255,12 @@ which JavaScript cannot set, so those two cannot be driven from the page.
 
 `ThrottlerGuard` is an `APP_GUARD`, so a new controller is limited the moment it exists and
 opening a hole is an explicit `@SkipThrottle()` — same reasoning as `JwtAuthGuard`. Two
-budgets, both per client IP (`config/throttle.ts`): 120/min default, and 10/min on `signup`
-and `signin` (then blocked for 5 minutes). Over the limit is a **429**, returned before the
+budgets, both per client IP (`config/throttle.ts`): 120/min default, and 10/min on `signup`,
+`signin` and `resend-verification` (then blocked for 5 minutes). `resend-verification` is on
+the strict one because it makes the server send mail on demand — the only route here that
+costs money and can be aimed at someone else's inbox. `verify-email` keeps the default: the
+token is 32 random bytes, so there is nothing worth guessing, and a tight budget would only
+punish someone clicking a stale link twice. Over the limit is a **429**, returned before the
 credential check runs. `refresh` keeps the default budget deliberately — it fires on every
 page load, and reuse detection punishes a replayed token far more precisely.
 `GET /api/health` is exempt, because monitoring polls it on a fixed interval.
@@ -292,6 +304,52 @@ revocation, and therefore a real `signout`, possible at all.
 - `signOut` revokes only the presented session; `revokeAllForUser()` is for password changes
   and reuse detection.
 
+## Email verification
+
+Signup mails a confirmation link; `POST /auth/verify-email` redeems it and sets
+`users.email_verified_at`. **An unverified account works completely normally** — that was
+the explicit call. Blocking is safer and worse to use, and it is not what the verification
+is *for*: the point is to have a provable address before a Google or Apple identity is
+linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
+
+- **The token is bound to the address it was mailed to**, not just to the user row. Without
+  that, a link outstanding while the address changes — an admin edit through
+  `PATCH /user/:id` — would confirm the **new** address, which nobody proved. That is the
+  same bypass `UserService.update` clears `email_verified_at` to close, approached from the
+  other side, so redemption requires the account to still have `email_verification_tokens.email`
+  (compared case-insensitively). A mismatch is the same generic 400 as everything else.
+- **Redeeming and confirming are one transaction, and the claim is conditional.**
+  `used_at IS NULL` is part of the `UPDATE`, so of two clicks arriving together exactly one
+  updates a row — checking `usedAt` in JavaScript first would let both through. And a
+  failure between burning the token and setting `email_verified_at` rolls both back, rather
+  than spending the link and leaving the address unconfirmed with nothing to retry with.
+- **The token is a row, not a JWT** (`email_verification_tokens`), the same shape as
+  `refresh_tokens` and for the same reason: a link sitting in a mailbox is a bearer
+  credential. Only a sha256 hash is stored, `used_at` makes it single-use, and it expires
+  in 24h (`config/verification.ts`). A JWT with those properties needs a revocation table
+  anyway, at which point the table *is* the design.
+- **Unknown, expired and already-used all return the same 400**, and `resend-verification`
+  answers identically whether the address is unknown, pending or already confirmed. Same
+  reasoning as signin's generic 401: an honest answer turns a public route into a list of
+  who has registered.
+- **Changing an email clears `email_verified_at`** (`UserService.update`). Without it the
+  whole thing is bypassable — confirm an address you own, then change it to the one you
+  want, and the account reads as verified for an address nobody proved. That is the exact
+  takeover path this exists to close, so the reset lives next to the assignment.
+- **Mail is a no-op without `RESEND_API_KEY`**, logging what it would have sent. This is
+  load-bearing, not a convenience: signup sends mail, so a mail layer that threw or hung
+  without a provider would make signup — and most of the suite — need a network and a paid
+  account. `MailService` never throws at its caller either; the account exists by the time
+  it runs, and a 500 would tell someone they have no account when they do.
+- Sent through `fetch`, not the `resend` SDK. One HTTP POST does not need a dependency, and
+  this way the whole protocol is readable in `mail.service.ts`.
+- **Every send carries a 5s deadline** (`AbortSignal.timeout`). `fetch` has no default
+  timeout, and signup awaits this call *after* committing the account: a provider that
+  accepts the connection and then says nothing would leave someone waiting on a response
+  for an account that already exists, and they would assume signup failed and try again. A
+  missed deadline is logged as itself — not as "could not reach Resend" — and costs
+  nothing but a resend.
+
 Login rules that look wrong but aren't: `findByEmail` returns `null` instead of throwing
 404, and both "unknown email" and "wrong password" return the **same** generic 401.
 Distinguishable answers would make the route an account-enumeration oracle. For the same
@@ -330,12 +388,20 @@ since it is exactly the kind of thing that breaks silently.
 ## Data model
 
 `users`: `id` bigint PK auto · `email` varchar(100) unique · `password_hash` · `role` enum
-(`ADMIN`/`USER`, default `USER`) · `created_at`
+(`ADMIN`/`USER`, default `USER`) · `email_verified_at` (null) · `created_at`
+
+`email_verified_at` is a timestamp rather than a flag because "when" answers questions a
+boolean cannot, and a boolean is one `!== null` away. Responses expose only the boolean.
 
 `role` is **not** on `CreateUserDto` (nor on `UpdateUserDto`, which derives from it) on
 purpose: signup is public, so a settable role would let anyone mint an admin, and
 `forbidNonWhitelisted` turns a client-sent `role` into a 400. It comes from the column
 default; promoting is out of band, via `pnpm set-role`.
+
+`email_verification_tokens`: `id` · `user_id` FK→users (CASCADE) · `token_hash` varchar(64)
+unique · `email` varchar(100) · `expires_at` · `used_at` (null) · `created_at`. One row per
+link ever mailed. `email` is the address the link was sent to, and redemption requires the
+account to still have it — a token proves something about an address, not about a row.
 
 `profiles`: `id` · `user_id` unique FK→users (CASCADE) · `username` unique varchar(30),
 lowercase/digits/underscore · `display_name` · `bio` (280, null) · `avatar_url` (null) ·
@@ -386,7 +452,7 @@ fails startup instead of surfacing as a connection error later. **Never print or
 Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NAME` ·
 `JWT_SECRET` (≥32) `JWT_EXPIRES_IN` · `JWT_REFRESH_SECRET` (≥32, **different**)
 `JWT_REFRESH_EXPIRES_IN` · `CORS_ORIGIN` (comma-separated; `credentials: true` forbids `*`)
-· optional `CLIENT_DIST`, `TRUST_PROXY`.
+· optional `CLIENT_DIST`, `TRUST_PROXY`, `RESEND_API_KEY`, `MAIL_FROM`, `APP_URL`.
 
 - The `DB_` prefix exists because `@nestjs/config` does **not** override variables already
   present in the environment, so an unprefixed name could lose to the OS or CI.
@@ -410,6 +476,13 @@ Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NA
   `config/data-source.ts`, which takes the same `.env`, so the two cannot disagree.
 - Because development uses `synchronize`, the dev database's `migrations` table stays empty.
   Expected, not a problem.
+- **`MAIL_FROM` and `APP_URL` are only *conditionally* optional** — `@ValidateIf` makes both
+  required the moment `RESEND_API_KEY` is set. Mail with no `From` is refused by the
+  provider and a link with no origin is unclickable, and both of those are things to learn
+  at boot rather than from the first person who cannot confirm their address.
+- `APP_URL` is deliberately not taken from `CORS_ORIGIN`'s first entry. That list is about
+  who may *call* the API; adding an origin to it should not silently change where a mailed
+  link points.
 
 ## Errors
 
@@ -454,8 +527,9 @@ strings.
 
 Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, real tests, and
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
-Profiles, collections and beats are in with ownership checks throughout.
-**Current totals: `pnpm test` 110 unit, `pnpm test:e2e` 29 e2e.** Neither suite needs a live
+Profiles, collections and beats are in with ownership checks throughout. Every route is
+versioned under `/api/v1`, and signup confirms the address by mail.
+**Current totals: `pnpm test` 132 unit, `pnpm test:e2e` 41 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with
@@ -466,7 +540,8 @@ database backups. `DEPLOY.md` is the runbook. Deliberately **one app replica** �
 `migrationsRun` at boot and in-memory rate-limit
 counters both assume a single instance.
 
-Not done, and the obvious next steps: API **versioning**; automated deploys.
+Not done, and the obvious next steps: automated deploys; the `auth_identities` table and
+then Google/Apple sign-in, which email verification is the prerequisite for.
 
 **CI** (`.github/workflows/ci.yml`) runs on every PR and every push to `main`: install,
 `lint:check`, `typecheck`, both suites, `build`. No MySQL, no `.env`. It must stay

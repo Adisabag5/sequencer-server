@@ -25,6 +25,27 @@ export class ProfileService {
     return profile;
   }
 
+  /**
+   * The caller's own profile, with the account-level `emailVerified` flag on it.
+   *
+   * Separate from findByUserId because that one also feeds update(), which has
+   * no use for the user relation and would write it back on every save. The
+   * flag is attached here rather than exposed on its own route so Pulse can
+   * decide whether to nag from the request it already makes on load.
+   */
+  async findMine(userId: string): Promise<Profile> {
+    const profile = await this.profileRepo.findOne({
+      where: { userId },
+      relations: { user: true },
+    });
+    if (!profile)
+      throw new NotFoundException(`Profile for user ${userId} not found`);
+
+    profile.emailVerified = profile.user.emailVerifiedAt !== null;
+
+    return profile;
+  }
+
   async findByUsername(username: string): Promise<Profile> {
     const profile = await this.profileRepo.findOneBy({ username });
     if (!profile) throw new NotFoundException(`Profile ${username} not found`);

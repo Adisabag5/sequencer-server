@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
+  ApiBadRequestResponse,
   ApiConflictResponse,
   ApiCookieAuth,
   ApiCreatedResponse,
@@ -21,7 +22,10 @@ import {
 } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { AuthService, AuthResponse, AuthSession } from './auth.service';
+import { EmailVerificationService } from './email-verification.service';
 import { SignInDto } from './dto/sign-in.dto';
+import { VerifyEmailDto } from './dto/verify-email.dto';
+import { ResendVerificationDto } from './dto/resend-verification.dto';
 import { AuthResponseDto, MessageResponseDto } from './dto/auth-response.dto';
 import { CreateUserDto } from '../user/dto/create-user.dto';
 import { Public } from './decorators/public.decorator';
@@ -51,6 +55,7 @@ const SETS_REFRESH_COOKIE =
 export class AuthController {
   constructor(
     private readonly authService: AuthService,
+    private readonly emailVerification: EmailVerificationService,
     private readonly config: ConfigService,
   ) {}
 
@@ -160,6 +165,52 @@ export class AuthController {
     }
 
     return result;
+  }
+
+  @Public()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Confirm an email address with the token from the link',
+    description:
+      'Public, because the link is clicked from a mailbox and the person may ' +
+      'not be signed in anywhere. An unknown, expired and already-used token ' +
+      'all return the same 400 — telling them apart would reveal whether a ' +
+      'token ever existed, and therefore who has an unconfirmed account. ' +
+      'Keeps the default 120/min budget rather than the strict one: the token ' +
+      'is 32 random bytes, so there is nothing here worth guessing at, and a ' +
+      'tight budget would instead punish someone clicking a stale link twice.',
+  })
+  @ApiOkResponse({ type: MessageResponseDto })
+  @ApiBadRequestResponse({
+    description: 'Unknown, expired or already-used token.',
+  })
+  @Post('verify-email')
+  verifyEmail(
+    @Body() verifyEmailDto: VerifyEmailDto,
+  ): Promise<{ message: string }> {
+    return this.emailVerification.verify(verifyEmailDto.token);
+  }
+
+  @Public()
+  @Throttle(AUTH_THROTTLE)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Send a fresh confirmation link',
+    description:
+      'Public and on the strict 10/min budget, then blocked for 5 minutes, ' +
+      'because it makes the server send mail on demand — the one route here ' +
+      "that costs money and can be pointed at someone else's inbox. The " +
+      'response is identical whether the address is unknown, already ' +
+      'confirmed or genuinely pending, so this cannot be used to discover ' +
+      'who has registered.',
+  })
+  @ApiOkResponse({ type: MessageResponseDto })
+  @ApiTooManyRequestsResponse({ description: 'Over the strict auth budget.' })
+  @Post('resend-verification')
+  resendVerification(
+    @Body() resendVerificationDto: ResendVerificationDto,
+  ): Promise<{ message: string }> {
+    return this.emailVerification.resendTo(resendVerificationDto.email);
   }
 
   private sendSession(

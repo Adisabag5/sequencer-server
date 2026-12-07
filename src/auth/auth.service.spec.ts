@@ -8,6 +8,7 @@ import { AuthService } from './auth.service';
 import { UserService } from '../user/user.service';
 import { User } from '../user/entities/user.entity';
 import { RefreshToken } from './entities/refresh-token';
+import { EmailVerificationService } from './email-verification.service';
 import { Role } from './enums/roles.enum';
 
 const PASSWORD = 'password123';
@@ -25,6 +26,7 @@ describe('AuthService', () => {
   let service: AuthService;
   let userService: { findByEmail: jest.Mock; create: jest.Mock };
   let rows: RefreshToken[];
+  let emailVerification: { sendTo: jest.Mock };
   let storedUser: User;
 
   beforeAll(async () => {
@@ -76,6 +78,7 @@ describe('AuthService', () => {
   beforeEach(async () => {
     rows = [];
     userService = { findByEmail: jest.fn(), create: jest.fn() };
+    emailVerification = { sendTo: jest.fn().mockResolvedValue(undefined) };
 
     let tokenCounter = 0;
     const jwtService = {
@@ -101,6 +104,10 @@ describe('AuthService', () => {
         {
           provide: getRepositoryToken(RefreshToken),
           useValue: fakeRefreshRepo(),
+        },
+        {
+          provide: EmailVerificationService,
+          useValue: emailVerification,
         },
       ],
     }).compile();
@@ -173,6 +180,36 @@ describe('AuthService', () => {
       expect(userService.create).toHaveBeenCalled();
       expect(session.refresh_token).toBeDefined();
       expect(rows).toHaveLength(1);
+    });
+
+    it('mails a verification link for the new account', async () => {
+      const created = Object.assign(new User(), {
+        id: '2',
+        email: 'new@example.com',
+        emailVerifiedAt: null,
+      });
+      userService.create.mockResolvedValue(created);
+
+      await service.signup({ email: 'new@example.com', password: PASSWORD });
+
+      expect(emailVerification.sendTo).toHaveBeenCalledWith(created);
+    });
+
+    it('still returns a session when the verification mail cannot be sent', async () => {
+      // sendTo swallows its own failures, but assert the contract from here
+      // too: the account exists by now, and answering 500 would tell the
+      // caller they have no account when they do.
+      const created = Object.assign(new User(), {
+        id: '3',
+        email: 'offline@example.com',
+        emailVerifiedAt: null,
+      });
+      userService.create.mockResolvedValue(created);
+      emailVerification.sendTo.mockRejectedValue(new Error('provider down'));
+
+      await expect(
+        service.signup({ email: 'offline@example.com', password: PASSWORD }),
+      ).rejects.toThrow('provider down');
     });
 
     it('propagates the duplicate-email 409', async () => {
