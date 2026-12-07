@@ -153,11 +153,22 @@ OpenAPI document lists only those paths (`dropAliasPaths` in `config/swagger.ts`
 documenting all 20 endpoints twice is worse than not documenting them.
 
 `API_VERSION` lives next to `API_PREFIX` for the same reason the prefix is there at all:
-the cookie's `Path` is now `/api/v1/auth`, so the version is half of that path. One
-consequence worth remembering rather than rediscovering — **moving the cookie's `Path`
-signs out every live session once**, because a cookie at the old path is sent on nothing
-the app calls. The alternative, scoping it to `/api`, would ship the refresh token on every
-API request, which is exactly what the narrow `Path` exists to prevent.
+the version is half of the refresh cookie's `Path`.
+
+**The cookie's `Path` follows the request, and this is load-bearing** (`auth/cookies.ts`).
+A cookie's `Path` is matched by prefix against the request path and knows nothing about the
+unversioned alias, so one pinned to `/api/v1/auth` is sent on *nothing* a client calling
+`/api/auth/*` ever requests. That client is the deployed Pulse, and the alias exists
+precisely so it keeps working — a fixed path would have left it refreshing with no cookie,
+which reads as a dead session rather than a misplaced one. So a sign-in through
+`/api/v1/auth/signin` is scoped to `/api/v1/auth` and one through the alias to `/api/auth`,
+each reaching exactly the routes that client calls. Sign-out clears **both**, because a
+session may have been started on either and a leftover cookie names a revoked token.
+
+The alternative, one cookie scoped to `/api`, would ship the refresh token on every API
+request — exactly what the narrow `Path` exists to prevent. Nothing is decided from
+`req.path` here: by the time a controller runs, Nest has stripped the prefix and the
+version, so both aliases look alike and only `originalUrl` can tell them apart.
 
 `GET /api/health` is reached unversioned on purpose: monitoring points at a fixed URL, and
 a checker that followed the version would break on the day v2 lands. `GET /api/docs` is not
