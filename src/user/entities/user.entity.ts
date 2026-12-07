@@ -4,8 +4,7 @@ import {
   PrimaryGeneratedColumn,
   CreateDateColumn,
 } from 'typeorm';
-import { Exclude } from 'class-transformer';
-import { ApiHideProperty, ApiProperty } from '@nestjs/swagger';
+import { ApiProperty } from '@nestjs/swagger';
 import { Role } from '../../auth/enums/roles.enum';
 
 @Entity('users')
@@ -24,16 +23,10 @@ export class User {
   })
   email!: string;
 
-  /**
-   * @Exclude() keeps this out of responses; @ApiHideProperty() keeps it out of
-   * the OpenAPI document. They are separate libraries reading separate
-   * metadata, so one does not imply the other — and a hash in the published
-   * schema would advertise both the field and the algorithm.
-   */
-  @ApiHideProperty()
-  @Exclude()
-  @Column({ name: 'password_hash' })
-  passwordHash!: string;
+  // No password_hash here any more. Credentials live in `auth_identities`, one
+  // row per provider, so an account with no password at all is representable —
+  // see src/auth/entities/auth-identity.ts, which also carries the @Exclude()
+  // and @ApiHideProperty() that used to sit on this column.
 
   @ApiProperty({
     enum: Role,

@@ -24,17 +24,25 @@ async function messageOf(promise: Promise<unknown>): Promise<string> {
 
 describe('AuthService', () => {
   let service: AuthService;
-  let userService: { findByEmail: jest.Mock; create: jest.Mock };
+  let userService: {
+    findByEmail: jest.Mock;
+    findForPasswordLogin: jest.Mock;
+    create: jest.Mock;
+  };
+  let storedHash: string;
   let rows: RefreshToken[];
   let emailVerification: { sendTo: jest.Mock };
   let storedUser: User;
 
   beforeAll(async () => {
+    // The hash lives on the PASSWORD identity now, not on the user, and
+    // signIn gets both from findForPasswordLogin in one call.
+    storedHash = await bcrypt.hash(PASSWORD, 10);
     storedUser = Object.assign(new User(), {
       id: '1',
       email: 'adi@example.com',
-      passwordHash: await bcrypt.hash(PASSWORD, 10),
       role: Role.USER,
+      emailVerifiedAt: null,
       createdAt: new Date(),
     });
   });
@@ -77,7 +85,11 @@ describe('AuthService', () => {
 
   beforeEach(async () => {
     rows = [];
-    userService = { findByEmail: jest.fn(), create: jest.fn() };
+    userService = {
+      findByEmail: jest.fn(),
+      findForPasswordLogin: jest.fn(),
+      create: jest.fn(),
+    };
     emailVerification = { sendTo: jest.fn().mockResolvedValue(undefined) };
 
     let tokenCounter = 0;
@@ -121,7 +133,10 @@ describe('AuthService', () => {
 
   describe('signIn', () => {
     it('issues both tokens and records the session', async () => {
-      userService.findByEmail.mockResolvedValue(storedUser);
+      userService.findForPasswordLogin.mockResolvedValue({
+        user: storedUser,
+        passwordHash: storedHash,
+      });
 
       const session = await service.signIn('adi@example.com', PASSWORD);
 
@@ -137,7 +152,10 @@ describe('AuthService', () => {
     });
 
     it('stores only a hash of the refresh token, never the token', async () => {
-      userService.findByEmail.mockResolvedValue(storedUser);
+      userService.findForPasswordLogin.mockResolvedValue({
+        user: storedUser,
+        passwordHash: storedHash,
+      });
 
       const session = await service.signIn('adi@example.com', PASSWORD);
 
@@ -146,25 +164,42 @@ describe('AuthService', () => {
     });
 
     it('rejects a wrong password with 401', async () => {
-      userService.findByEmail.mockResolvedValue(storedUser);
+      userService.findForPasswordLogin.mockResolvedValue({
+        user: storedUser,
+        passwordHash: storedHash,
+      });
 
       await expect(
         service.signIn('adi@example.com', 'wrong'),
       ).rejects.toBeInstanceOf(UnauthorizedException);
     });
 
-    it('gives the SAME message for unknown email and wrong password', async () => {
-      userService.findByEmail.mockResolvedValueOnce(null);
+    it('gives the SAME message for unknown email, wrong password and no password identity', async () => {
+      userService.findForPasswordLogin.mockResolvedValueOnce(null);
       const unknownEmail = await messageOf(
         service.signIn('nobody@example.com', PASSWORD),
       );
 
-      userService.findByEmail.mockResolvedValueOnce(storedUser);
+      userService.findForPasswordLogin.mockResolvedValueOnce({
+        user: storedUser,
+        passwordHash: storedHash,
+      });
       const wrongPassword = await messageOf(
         service.signIn('adi@example.com', 'wrong'),
       );
 
-      expect(unknownEmail).toBe(wrongPassword);
+      // The third case the identities table introduces: the address exists but
+      // has no password at all, as a Google-only account will not. It must be
+      // as indistinguishable as the other two, or signin becomes a way to ask
+      // "does this person sign in with Google?"
+      userService.findForPasswordLogin.mockResolvedValueOnce(null);
+      const noPasswordIdentity = await messageOf(
+        service.signIn('google-only@example.com', PASSWORD),
+      );
+
+      expect(
+        new Set([unknownEmail, wrongPassword, noPasswordIdentity]).size,
+      ).toBe(1);
     });
   });
 
@@ -223,7 +258,10 @@ describe('AuthService', () => {
 
   describe('refresh', () => {
     const signIn = async () => {
-      userService.findByEmail.mockResolvedValue(storedUser);
+      userService.findForPasswordLogin.mockResolvedValue({
+        user: storedUser,
+        passwordHash: storedHash,
+      });
       return service.signIn('adi@example.com', PASSWORD);
     };
 
@@ -270,7 +308,10 @@ describe('AuthService', () => {
 
   describe('signOut', () => {
     it('revokes only the presented session', async () => {
-      userService.findByEmail.mockResolvedValue(storedUser);
+      userService.findForPasswordLogin.mockResolvedValue({
+        user: storedUser,
+        passwordHash: storedHash,
+      });
       const phone = await service.signIn('adi@example.com', PASSWORD);
       const laptop = await service.signIn('adi@example.com', PASSWORD);
 
@@ -283,7 +324,10 @@ describe('AuthService', () => {
     });
 
     it('a retry after signout is rejected without killing other sessions', async () => {
-      userService.findByEmail.mockResolvedValue(storedUser);
+      userService.findForPasswordLogin.mockResolvedValue({
+        user: storedUser,
+        passwordHash: storedHash,
+      });
       const phone = await service.signIn('adi@example.com', PASSWORD);
       await service.signIn('adi@example.com', PASSWORD);
 
