@@ -34,7 +34,7 @@ import {
   REFRESH_COOKIE,
   REFRESH_COOKIE_PATHS,
   refreshCookieOptions,
-  refreshCookiePath,
+  sendRefreshCookie,
 } from './cookies';
 import { REFRESH_COOKIE_SCHEME } from '../config/swagger';
 import { Throttle } from '@nestjs/throttler';
@@ -218,16 +218,7 @@ export class AuthController {
     req: Request,
     res: Response,
   ): AuthResponse {
-    res.cookie(
-      REFRESH_COOKIE,
-      session.refresh_token,
-      refreshCookieOptions(
-        this.config,
-        // Scoped to the paths this client actually calls — see cookies.ts.
-        refreshCookiePath(req),
-        session.refresh_expires_at,
-      ),
-    );
+    sendRefreshCookie(req, res, this.config, session);
 
     return { access_token: session.access_token, user: session.user };
   }

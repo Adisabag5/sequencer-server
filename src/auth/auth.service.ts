@@ -112,6 +112,16 @@ export class AuthService {
     return result.affected ?? 0;
   }
 
+  /**
+   * A session for a user who was authenticated somewhere else — by Google, by
+   * Apple. Exposes startSession without making it public: the caller has
+   * already done the proving, and everything downstream of here is identical to
+   * a password sign-in, which is the point of having one session model.
+   */
+  startSessionFor(user: User): Promise<AuthSession> {
+    return this.startSession(user);
+  }
+
   private async startSession(user: User): Promise<AuthSession> {
     const payload = {
       sub: user.id,

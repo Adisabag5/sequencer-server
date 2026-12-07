@@ -13,12 +13,20 @@ import { RefreshToken } from './entities/refresh-token';
 import { EmailVerificationToken } from './entities/email-verification-token';
 import { EmailVerificationService } from './email-verification.service';
 import { MailModule } from '../mail/mail.module';
+import { AuthIdentity } from './entities/auth-identity';
+import { ExternalIdentityService } from './external-identity.service';
+import { ProfileModule } from '../profile/profile.module';
 
 @Module({
   imports: [
     UserModule,
     MailModule,
-    TypeOrmModule.forFeature([RefreshToken, EmailVerificationToken]),
+    ProfileModule,
+    TypeOrmModule.forFeature([
+      RefreshToken,
+      EmailVerificationToken,
+      AuthIdentity,
+    ]),
 
     JwtModule.registerAsync({
       imports: [ConfigModule],
@@ -37,10 +45,11 @@ import { MailModule } from '../mail/mail.module';
   providers: [
     AuthService,
     EmailVerificationService,
+    ExternalIdentityService,
     JwtStrategy,
     JwtRefreshStrategy,
     { provide: APP_GUARD, useClass: JwtAuthGuard },
   ],
-  exports: [AuthService, EmailVerificationService],
+  exports: [AuthService, EmailVerificationService, ExternalIdentityService],
 })
 export class AuthModule {}
