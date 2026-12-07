@@ -64,15 +64,21 @@ services:
 
   app:
     # A pulled image, not `build: .` — CI builds it once and pushes it to GHCR,
-    # and this box only ever pulls. The tag is overridable so a rollback is a
-    # tag, not a rebuild:
+    # and this box only ever pulls.
     #
-    #   IMAGE_TAG=<sha> docker compose up -d
+    # A whole reference rather than a tag, because the deploy pins a **digest**:
+    # `prod` is a mutable pointer and can move between an approval and a pull,
+    # so a deploy that asked for `prod` could start an image nobody approved.
+    # The workflow writes the line it wants into .env:
     #
-    # `prod` moves with every deploy, which is why the SHA tag exists at all.
+    #   APP_IMAGE=ghcr.io/adisabag5/sequencer-server@sha256:<digest>
+    #
+    # which is also how a rollback is pinned by hand — see DEPLOY.md. The
+    # fallback keeps a box with no APP_IMAGE line working, and the SHA tag CI
+    # also pushes is what makes an old digest findable in the registry.
     # The package must be public, or the box needs `docker login ghcr.io` with
     # a read:packages token — see DEPLOY.md.
-    image: ghcr.io/adisabag5/sequencer-server:${IMAGE_TAG:-prod}
+    image: ${APP_IMAGE:-ghcr.io/adisabag5/sequencer-server:prod}
     restart: unless-stopped
     # Reap zombie processes in a long-running container.
     init: true

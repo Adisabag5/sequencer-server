@@ -48,7 +48,7 @@ NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger`
 | undo the last migration | `pnpm migration:revert` |
 | write a new migration | `pnpm typeorm migration:generate src/migrations/<Name>` |
 | run app + MySQL in Docker | `docker compose pull && docker compose up -d` (see DEPLOY.md) |
-| roll the deployed image back | `IMAGE_TAG=<sha> docker compose up -d` **on the VPS** |
+| roll the deployed image back | set `APP_IMAGE=` in `.env` **on the VPS**, then `docker compose up -d` |
 | build the image alone | `docker build -t sequencer-server .` |
 | back up the DB (on the VPS) | `ops/backup-db.sh` — dump, verify, rotate; from cron |
 
@@ -449,7 +449,8 @@ unformatted code.
 green builds the image, pushes it to `ghcr.io/adisabag5/sequencer-server` tagged both `prod`
 and the commit SHA, and then waits: the `deploy` job targets the `production` GitHub
 Environment, which has a required reviewer. On approval it SSHes in, resets the checkout to
-that SHA, `docker compose pull && up -d`, and polls `/api/health` — failing the job if the
+that SHA, pins the image **by digest**, `docker compose pull && up -d`, checks that the
+container really is running that digest, and polls `/api/health` — failing the job if the
 server never answers. The box builds nothing.
 
 - It is a **separate workflow on `workflow_run`**, not a job in `ci.yml`, so an approval
@@ -458,8 +459,21 @@ server never answers. The box builds nothing.
   that triggered CI. The image tag comes from `github.event.workflow_run.head_sha`; the
   wrong one mislabels the image the moment two merges land together.
 - The approval gate exists because `migrationsRun: true` makes every deploy an unattended
-  schema change, and `prod` moving is what a rollback has to undo — hence the SHA tag and
-  `image: …:${IMAGE_TAG:-prod}` in Compose.
+  schema change, and `prod` moving is what a rollback has to undo — hence the SHA tag, and
+  `image: ${APP_IMAGE:-…:prod}` in Compose so a whole reference can be pinned.
+- **It deploys the digest, not the `prod` tag.** A tag is a mutable pointer, so `prod` can
+  move between the approval and the pull — two deploys approved out of order is enough —
+  and the box would start an image nobody approved while the run reports the commit it
+  meant to ship. The digest comes from `docker/build-push-action`'s own `digest` output,
+  the deploy refuses to run without one, and after `up -d` it inspects the container's
+  repository digests and fails if ours is not among them.
+- **It refuses to go backwards.** `workflow_run` fires whenever a CI run finishes and runs
+  finish out of order, so a slow run on an older commit can land after a newer one is live
+  — and roll production back, migrations and all. The box keeps the live commit in
+  `.deployed-revision`, and a candidate that is an ancestor of it fails. The comparison is
+  made on the box while holding `flock` on `.deploy.lock`, because anywhere earlier the
+  answer is stale by the time it is used, and the workflow's concurrency group knows
+  nothing about a deploy run by hand.
 - Watchtower was considered and **not** taken: unattended restarts, therefore unattended
   migrations, with no record of what changed.
 

@@ -356,9 +356,20 @@ merge to main  →  CI (check)  →  build + push to GHCR  →  [your approval] 
 
 `.github/workflows/deploy.yml` does it. Three properties of that shape are the point:
 
-- **The image is built once, in CI, and the box only pulls.** A 1 vCPU VPS compiling
-  TypeScript competes with the server it is about to replace, and what ends up deployed is
-  identifiable by digest rather than by "whatever `git pull` brought".
+- **The image is built once, in CI, and the box pulls it by digest.** A 1 vCPU VPS
+  compiling TypeScript competes with the server it is about to replace. The digest, not the
+  `prod` tag, is what the box is told to run: a tag is a mutable pointer and can move
+  between your approval and the pull — two deploys approved out of order is enough — and
+  the box would then start an image nobody approved while the run reported the commit it
+  meant to ship. After `up -d` the job inspects the running container and fails if its
+  repository digest is not the one it asked for.
+- **It will not roll production backwards.** `workflow_run` fires whenever a CI run
+  finishes, and runs finish out of order, so a slow run on an older commit can land after a
+  newer one is already live. The box records what is deployed in
+  `$DEPLOY_PATH/.deployed-revision`, and a candidate that is an ancestor of that fails the
+  deploy — decided on the box, holding the deploy lock, because anywhere else the answer is
+  already stale by the time it is used. The same lock (`$DEPLOY_PATH/.deploy.lock`, via
+  `flock`) keeps a deploy you run by hand from interleaving with this one.
 - **It waits for you.** The `deploy` job targets the `production` GitHub Environment, which
   has a required reviewer, so nothing touches the box until you click. That gate is not
   ceremony: `migrationsRun: true` means every deploy is an unattended schema change.
@@ -370,11 +381,22 @@ What happens on the box, in the one SSH command the job runs:
 
 ```bash
 cd "$DEPLOY_PATH"
-git fetch origin main && git checkout main && git reset --hard "$SHA"
+flock .deploy.lock                       # or wait for whoever holds it
+git fetch origin main
+# refuse if $SHA is an ancestor of $(cat .deployed-revision)
+git checkout main && git reset --hard "$SHA"
+echo "APP_IMAGE=$IMAGE@$DIGEST" >> .env  # replacing any previous line
 docker compose pull
 docker compose up -d
+# fail unless the running container's repo digest is $IMAGE@$DIGEST
+echo "$SHA" > .deployed-revision
 docker image prune -f
 ```
+
+`APP_IMAGE` is written into `.env` rather than passed to that one command on purpose:
+otherwise the next `docker compose up -d` run by hand on the box falls back to
+`${APP_IMAGE:-…:prod}` and can quietly move the app off the approved image — which is the
+whole thing a pinned rollback has just gone to the trouble of avoiding.
 
 Pulse's client deploys from its own repository on the same principle, and the two never
 wait for each other: `Adisabag5/visual-sequencer`'s workflow rsyncs the built app into the
@@ -419,15 +441,29 @@ than passwordless sudo.
 #### Rolling back
 
 The previous image is still in the registry under its own SHA tag — that is what the SHA
-tag is for, since `prod` moves with every deploy. On the box:
+tag is for, since `prod` moves with every deploy. On the box, edit the `APP_IMAGE` line in
+`.env` and bring it up:
 
 ```bash
-IMAGE_TAG=<previous-sha> docker compose up -d
+cd "$DEPLOY_PATH"
+# The SHA tag is easier to read; a @sha256:… digest is exact. Either works here.
+sed -i '/^APP_IMAGE=/d' .env
+echo 'APP_IMAGE=ghcr.io/adisabag5/sequencer-server:<previous-sha>' >> .env
+docker compose pull app && docker compose up -d
 curl -s https://$DOMAIN/api/health
 ```
 
-Compose substitutes `${IMAGE_TAG:-prod}`, so this pins that one image and nothing else
-changes. Find the SHA in the deploy run, or in the repo's Packages tab.
+In `.env` rather than `APP_IMAGE=… docker compose up -d`, so the pin survives the next
+restart — a one-command override is gone the moment anyone runs plain `up -d`.
+
+Compose substitutes `${APP_IMAGE:-…:prod}`, so this pins that one image and nothing else
+changes. Find the SHA in the deploy run, or the digest in the repo's Packages tab.
+
+Leave `.deployed-revision` alone while you do this. It records the newer commit, which is
+correct — that commit *has* been deployed — and it means the fix you push next, being a
+descendant, deploys normally. If you instead need the pipeline to put an **older** commit
+live deliberately, write that commit into the file (or delete it) before approving, or the
+deploy will refuse to go backwards.
 
 Two things it does **not** undo, and both matter more than the image:
 
@@ -453,8 +489,10 @@ git pull
 docker compose pull && docker compose up -d
 ```
 
-That pulls whatever `prod` currently points at — the last image CI built, which is not
-necessarily what `git pull` just brought. To run a local build instead, add
+That pulls whatever `APP_IMAGE` in `.env` points at — the digest the last deploy pinned,
+or `prod` if there is no such line, and neither is necessarily what `git pull` just
+brought. It also leaves `.deployed-revision` stale, so update it if you want the next
+pipeline deploy to compare against reality. To run a local build instead, add
 `build: .` back to the app service; a 1 GB box may be OOM-killed compiling it.
 
 ### Backing up the database
