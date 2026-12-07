@@ -1,15 +1,55 @@
 import { ConfigService } from '@nestjs/config';
 import { CookieOptions, Request } from 'express';
 import { NodeEnv } from '../config/env.validation';
-import { API_PREFIX } from '../config/api-prefix';
+import { API_PREFIX, API_VERSIONED_PREFIX } from '../config/api-prefix';
 
 export const REFRESH_COOKIE = 'refresh_token';
 
-/** Scoped to the auth routes, so ordinary API calls never carry the cookie. */
-const COOKIE_PATH = `/${API_PREFIX}/auth`;
+/**
+ * The cookie is scoped to the auth routes, so ordinary API calls never carry
+ * it. Which auth routes, though, is not one answer: versioning left every
+ * route answering on BOTH `/api/v1/auth/*` and its unversioned alias
+ * `/api/auth/*`, and a cookie's Path is matched by prefix against the request
+ * path with no notion of aliases.
+ *
+ * So a cookie issued at `/api/v1/auth` is sent on nothing a client calling the
+ * legacy paths ever requests — meaning the deployed Pulse, which calls
+ * `/api/auth/refresh`, would get a refresh with no cookie and read it as a
+ * dead session. The alias exists precisely so that client keeps working, and
+ * pinning the cookie to one path quietly broke the half of it that matters.
+ *
+ * Hence: the path follows the request. Sign in through `/api/v1/auth/signin`
+ * and the cookie is scoped to `/api/v1/auth`; sign in through the alias and it
+ * is scoped to `/api/auth`. Either way it reaches exactly the routes that
+ * client calls, and no others. Widening it to `/api` instead would ship the
+ * refresh token on every API request, which is the one thing the narrow Path
+ * exists to prevent.
+ */
+export const VERSIONED_COOKIE_PATH = `/${API_VERSIONED_PREFIX}/auth`;
+export const LEGACY_COOKIE_PATH = `/${API_PREFIX}/auth`;
+
+/** Every path the refresh cookie is ever issued at. Sign-out clears them all. */
+export const REFRESH_COOKIE_PATHS = [
+  VERSIONED_COOKIE_PATH,
+  LEGACY_COOKIE_PATH,
+] as const;
+
+/**
+ * The cookie path for the request being answered.
+ *
+ * `originalUrl` rather than `req.path`: by the time a controller runs, Nest has
+ * stripped the global prefix and the version from the route, so `req.path` on
+ * both aliases looks the same and cannot tell them apart.
+ */
+export function refreshCookiePath(req: Request): string {
+  return req.originalUrl.startsWith(`/${API_VERSIONED_PREFIX}/`)
+    ? VERSIONED_COOKIE_PATH
+    : LEGACY_COOKIE_PATH;
+}
 
 export function refreshCookieOptions(
   config: ConfigService,
+  path: string,
   expiresAt?: Date,
 ): CookieOptions {
   const isProduction = config.get<string>('NODE_ENV') === NodeEnv.Production;
@@ -22,7 +62,7 @@ export function refreshCookieOptions(
     // SameSite=None exists for a frontend on a different domain — restore it,
     // together with that origin in CORS_ORIGIN, only if the two are split.
     sameSite: 'lax',
-    path: COOKIE_PATH,
+    path,
     ...(expiresAt ? { maxAge: expiresAt.getTime() - Date.now() } : {}),
   };
 }

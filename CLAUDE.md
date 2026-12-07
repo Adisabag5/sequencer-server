@@ -68,7 +68,8 @@ src/
   health/                  GET /api/health — public, and a real DB round trip
   migrations/              versioned schema SQL; production runs these at boot
   config/
-    api-prefix.ts          API_PREFIX — one source for the prefix AND the cookie Path
+    api-prefix.ts          API_PREFIX + API_VERSION — one source for the prefix, the
+                           version AND the cookie Path
     env.validation.ts      validateEnv(); fails boot on a bad .env
     data-source.ts         for the TypeORM CLI only — the app uses forRootAsync
     throttle.ts            the default budget and the strict auth one
@@ -107,27 +108,27 @@ ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron
 
 | Method | Path | Handler | Notes |
 |---|---|---|---|
-| GET | `/api` | AppController.getHello | `@Public()` |
-| GET | `/api/health` | HealthController.check | `@Public()`; `{status, uptimeSeconds, database}` |
+| GET | `/api/v1` | AppController.getHello | `@Public()` |
+| GET | `/api/v1/health` | HealthController.check | `@Public()`; `{status, uptimeSeconds, database}` |
 | GET | `/api/docs` | Swagger UI | **not a Nest route**; development and test only |
-| POST | `/api/auth/signup` | AuthService.signup | `@Public()`; 201 + `{access_token, user}`; 409 on duplicate |
-| POST | `/api/auth/signin` | AuthService.signIn | `@Public()`; **200** (nothing created); 401 on bad credentials |
-| POST | `/api/auth/refresh` | AuthService.refresh | `@Public()` + `JwtRefreshGuard`; **200**; rotates the cookie |
-| POST | `/api/auth/signout` | AuthService.signOut | cookie-authenticated; revokes **this** session only |
-| GET | `/api/profiles/me` | ProfileService.findByUserId | own profile |
-| PATCH | `/api/profiles/me` | update | 409 if the username is taken |
-| GET | `/api/profiles/:username` | findByUsername | 404 if missing |
-| POST | `/api/collections` | CollectionService.create | 409 on a duplicate name for that user |
-| GET | `/api/collections` | findAllForUser | only the caller's; **paginated** |
-| GET/PATCH/DELETE | `/api/collections/:id` | | 404 if missing, **403** if not yours; DELETE is 204 |
-| POST | `/api/beats` | BeatService.create | 400 unless `data.version` is a positive int |
-| GET | `/api/beats` | findAllForUser | `?collectionId=` filters; **paginated** |
-| GET/PATCH/DELETE | `/api/beats/:id` | | 404 if missing, **403** if not yours; DELETE is 204 |
-| POST | `/api/user` | UserService.create | hashes password (bcrypt, 10 rounds); 409 on duplicate email |
-| GET | `/api/user` | findAll | **paginated** |
-| GET | `/api/user/:id` | findOne | 404 if missing |
-| PATCH | `/api/user/:id` | update | 404 if missing, 409 on duplicate email; re-hashes `password` |
-| DELETE | `/api/user/:id` | remove | 404 if missing |
+| POST | `/api/v1/auth/signup` | AuthService.signup | `@Public()`; 201 + `{access_token, user}`; 409 on duplicate |
+| POST | `/api/v1/auth/signin` | AuthService.signIn | `@Public()`; **200** (nothing created); 401 on bad credentials |
+| POST | `/api/v1/auth/refresh` | AuthService.refresh | `@Public()` + `JwtRefreshGuard`; **200**; rotates the cookie |
+| POST | `/api/v1/auth/signout` | AuthService.signOut | cookie-authenticated; revokes **this** session only |
+| GET | `/api/v1/profiles/me` | ProfileService.findByUserId | own profile |
+| PATCH | `/api/v1/profiles/me` | update | 409 if the username is taken |
+| GET | `/api/v1/profiles/:username` | findByUsername | 404 if missing |
+| POST | `/api/v1/collections` | CollectionService.create | 409 on a duplicate name for that user |
+| GET | `/api/v1/collections` | findAllForUser | only the caller's; **paginated** |
+| GET/PATCH/DELETE | `/api/v1/collections/:id` | | 404 if missing, **403** if not yours; DELETE is 204 |
+| POST | `/api/v1/beats` | BeatService.create | 400 unless `data.version` is a positive int |
+| GET | `/api/v1/beats` | findAllForUser | `?collectionId=` filters; **paginated** |
+| GET/PATCH/DELETE | `/api/v1/beats/:id` | | 404 if missing, **403** if not yours; DELETE is 204 |
+| POST | `/api/v1/user` | UserService.create | hashes password (bcrypt, 10 rounds); 409 on duplicate email |
+| GET | `/api/v1/user` | findAll | **paginated** |
+| GET | `/api/v1/user/:id` | findOne | 404 if missing |
+| PATCH | `/api/v1/user/:id` | update | 404 if missing, 409 on duplicate email; re-hashes `password` |
+| DELETE | `/api/v1/user/:id` | remove | 404 if missing |
 
 **Everything the server answers lives under `/api`** (`setGlobalPrefix`). Pulse is served
 from the same origin in production, so without the prefix the Angular route `/auth` and the
@@ -135,10 +136,40 @@ API's `/auth/*` endpoints would share a path. `API_PREFIX` lives in `config/api-
 because the refresh cookie's `Path` must track it — a cookie on the wrong path is sent on no
 request at all, which reads as a broken session rather than a broken path.
 
-**Every `/api/user/*` route is ADMIN-only** — `@Roles(Role.ADMIN)` + `RolesGuard` sit on the
+**And under `/api/v1`** (`enableVersioning`, URI type). `defaultVersion` is
+`[API_VERSION, VERSION_NEUTRAL]`, which is what makes the version retroactive without a
+flag day: every controller is v1 with no `@Controller({ version })` anywhere, *and* every
+route still answers on its old unversioned path, so a Pulse tab open across the deploy
+keeps working. The alias is a transition — new code is written against `/api/v1`, and the
+OpenAPI document lists only those paths (`dropAliasPaths` in `config/swagger.ts`) because
+documenting all 20 endpoints twice is worse than not documenting them.
+
+`API_VERSION` lives next to `API_PREFIX` for the same reason the prefix is there at all:
+the version is half of the refresh cookie's `Path`.
+
+**The cookie's `Path` follows the request, and this is load-bearing** (`auth/cookies.ts`).
+A cookie's `Path` is matched by prefix against the request path and knows nothing about the
+unversioned alias, so one pinned to `/api/v1/auth` is sent on *nothing* a client calling
+`/api/auth/*` ever requests. That client is the deployed Pulse, and the alias exists
+precisely so it keeps working — a fixed path would have left it refreshing with no cookie,
+which reads as a dead session rather than a misplaced one. So a sign-in through
+`/api/v1/auth/signin` is scoped to `/api/v1/auth` and one through the alias to `/api/auth`,
+each reaching exactly the routes that client calls. Sign-out clears **both**, because a
+session may have been started on either and a leftover cookie names a revoked token.
+
+The alternative, one cookie scoped to `/api`, would ship the refresh token on every API
+request — exactly what the narrow `Path` exists to prevent. Nothing is decided from
+`req.path` here: by the time a controller runs, Nest has stripped the prefix and the
+version, so both aliases look alike and only `originalUrl` can tell them apart.
+
+`GET /api/health` is reached unversioned on purpose: monitoring points at a fixed URL, and
+a checker that followed the version would break on the day v2 lands. `GET /api/docs` is not
+a Nest route, so `enableVersioning` never touches it.
+
+**Every `/api/v1/user/*` route is ADMIN-only** — `@Roles(Role.ADMIN)` + `RolesGuard` sit on the
 controller, not on individual handlers. Pulse never calls these. Self-service account
-editing belongs on a `/api/user/me`-shaped route that takes the id from the token, the way
-`/api/profiles/me` does — never from a path parameter.
+editing belongs on a `/api/v1/user/me`-shaped route that takes the id from the token, the
+way `/api/v1/profiles/me` does — never from a path parameter.
 
 **Serving the frontend.** `CLIENT_DIST` points at the built Angular directory and the server
 serves it, falling back to `index.html` for any non-API GET so deep links reach the router.
@@ -235,19 +266,21 @@ bucket each request. Both fail silently, which is why it is never inferred.
 
 **Every route is protected by default.** `AuthModule` registers `JwtAuthGuard` as an
 `APP_GUARD`, so a new controller is guarded the moment it exists; opening a route is an
-explicit `@Public()`. Only `GET /`, `GET /api/health`, `POST /auth/signup` and
-`POST /auth/signin` are public.
+explicit `@Public()`. Only `GET /api/v1`, `GET /api/v1/health`,
+`POST /api/v1/auth/signup` and `POST /api/v1/auth/signin` are public — each on its
+unversioned alias too.
 
 Two tokens, two secrets. The **access token** (Bearer header, short-lived) is stateless and
-cannot be revoked. The **refresh token** lives in an httpOnly cookie scoped to `/api/auth`,
-and every one has a row in `refresh_tokens` — which is what makes revocation, and therefore
-a real `signout`, possible at all.
+cannot be revoked. The **refresh token** lives in an httpOnly cookie scoped to
+`/api/v1/auth`, and every one has a row in `refresh_tokens` — which is what makes
+revocation, and therefore a real `signout`, possible at all.
 
 - Cookie flags: `httpOnly` always; `secure` when `NODE_ENV=production`; `SameSite=Lax`,
-  because the app and the API share one origin. `Path=/api/auth`, so ordinary API calls
+  because the app and the API share one origin. `Path=/api/v1/auth`, so ordinary API calls
   never carry it. Splitting the frontend onto its own domain would mean `SameSite=None`
   (which requires `Secure`) plus that origin in `CORS_ORIGIN`.
-- **Rotation**: every `/auth/refresh` revokes the presented token and issues a new one.
+- **Rotation**: every `/api/v1/auth/refresh` revokes the presented token and issues a new
+  one.
 - **Reuse detection**: replaying a token revoked with reason `ROTATED` means two parties
   hold it, so every session for that user is revoked. A token revoked by `SIGNED_OUT` is
   just a stale client retrying — it 401s without touching other devices. That distinction
@@ -384,7 +417,7 @@ Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NA
 
 ```json
 { "statusCode": 409, "message": "...", "error": "Conflict",
-  "path": "/api/auth/signup", "timestamp": "2026-11-19T..." }
+  "path": "/api/v1/auth/signup", "timestamp": "2026-11-19T..." }
 ```
 
 - `message` is passed through untouched, **including the array `ValidationPipe` produces** —
@@ -422,7 +455,7 @@ strings.
 Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, real tests, and
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
 Profiles, collections and beats are in with ownership checks throughout.
-**Current totals: `pnpm test` 110 unit, `pnpm test:e2e` 21 e2e.** Neither suite needs a live
+**Current totals: `pnpm test` 110 unit, `pnpm test:e2e` 29 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with

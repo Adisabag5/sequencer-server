@@ -7,7 +7,7 @@ import { User } from '../../user/entities/user.entity';
  * describes it rather than replacing it.
  *
  * The refresh token is deliberately not in here. It never appears in a body —
- * it is set as an httpOnly cookie scoped to /api/auth, which is what makes it
+ * it is set as an httpOnly cookie scoped to /api/v1/auth, which is what makes it
  * unreadable to JavaScript and therefore worth revoking rather than just
  * expiring.
  */

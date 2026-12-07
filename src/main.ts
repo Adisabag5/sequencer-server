@@ -1,5 +1,10 @@
 import { NestFactory, Reflector } from '@nestjs/core';
-import { ClassSerializerInterceptor, ValidationPipe } from '@nestjs/common';
+import {
+  ClassSerializerInterceptor,
+  ValidationPipe,
+  VersioningType,
+  VERSION_NEUTRAL,
+} from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { ConfigService } from '@nestjs/config';
 import { existsSync } from 'node:fs';
@@ -9,7 +14,7 @@ import cookieParser from 'cookie-parser';
 import { AppModule } from './app.module';
 import { corsOriginChecker } from './config/cors';
 import { NodeEnv } from './config/env.validation';
-import { API_PREFIX } from './config/api-prefix';
+import { API_PREFIX, API_VERSION } from './config/api-prefix';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { MAX_REQUEST_BODY_BYTES } from './config/payload';
 import { setupSwagger } from './config/swagger';
@@ -35,6 +40,23 @@ async function bootstrap() {
   // each other today because the page is a GET and the endpoints are POSTs,
   // and the first GET added under /auth would shadow the sign-in page.
   app.setGlobalPrefix(API_PREFIX);
+
+  // URI versioning, so a breaking change to a shape can ship as /api/v2/beats
+  // beside /api/v1/beats instead of replacing it under a running client.
+  //
+  // defaultVersion carries both the version and VERSION_NEUTRAL, which is what
+  // makes this retroactive without a flag day: every controller is v1 without a
+  // single @Controller({ version }) anywhere, and every route also keeps
+  // answering on its old unversioned path. A Pulse tab left open across the
+  // deploy therefore keeps working, which a bare defaultVersion would not allow
+  // — it would move every path at once and 404 the running client.
+  //
+  // The alias is a transition, not the design: it goes away once Pulse calls
+  // /api/v1 and nothing else is pointed at the old paths.
+  app.enableVersioning({
+    type: VersioningType.URI,
+    defaultVersion: [API_VERSION, VERSION_NEUTRAL],
+  });
 
   app.enableCors({
     origin: corsOriginChecker(
