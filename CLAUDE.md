@@ -79,6 +79,8 @@ src/
     payload.ts             the beat data cap and the JSON body limit, which must agree
     verification.ts        the verification token's size and 24h lifetime
     load-dotenv.ts         reads .env for the decisions made BEFORE ConfigModule exists
+    legacy-password-column.ts   refuses to boot while users.password_hash still exists,
+                           because synchronize would drop it and every hash in it
     cors.ts                loopback only when NODE_ENV is development or test
     swagger.ts             DOCS_PATH + the Bearer/cookie schemes; dev and test only
   common/
@@ -93,7 +95,9 @@ src/
   mail/                    MailService — Resend over fetch; a logged NO-OP without an
                            API key, which is what lets signup send mail in tests
   auth/                    module, controller, service, dto/, entities/, plus:
-    cookies.ts             REFRESH_COOKIE name + httpOnly/SameSite/Path options
+    cookies.ts             REFRESH_COOKIE name + httpOnly/SameSite/Path options, and the
+                           breadcrumb that carries the client's API base across OAuth
+    email-address.ts       sameAddress(); two decisions turn on it, so it is not copied
     email-verification.service.ts   issues/redeems the confirmation links
     entities/refresh-token.ts   one row per session; sha256 hash, expiry, revoked_at/reason
     entities/email-verification-token.ts   same shape; sha256 hash, expiry, used_at
@@ -362,7 +366,11 @@ strategy and changes nothing here. Three paths:
 2. **Known email, new identity** — link the two, **but only if our account's address is
    confirmed**. If not, 409. This single check is what the whole email-verification task
    existed to make possible: registering with someone else's address and waiting for them
-   to use Google is a known account-takeover path.
+   to use Google is a known account-takeover path. The account is re-read `FOR UPDATE` and
+   both facts — still this address, still confirmed — are checked again inside the lock: the
+   gate is a read followed by a write that trusts it, and `PATCH /user/:id` can change an
+   address and withdraw its verification in between. `findByEmail` only answers which row to
+   lock; nothing is decided from it.
 3. **Unknown email** — create the account, with no password identity at all, and set
    `email_verified_at` from the provider's claim. Nagging someone to confirm an address
    Google just confirmed would be theatre, and leaving it null would trip the gate above if
@@ -378,6 +386,19 @@ strategy and changes nothing here. Three paths:
   param or a fragment puts a live credential in browser history, the `Referer` header and
   anything logging in between. Only the httpOnly cookie crosses; the client then calls
   `POST /auth/refresh`, which it already does on every page load.
+- **The refresh cookie's `Path` comes from the request that *started* the sign-in**, not
+  from the callback (`OAUTH_REFRESH_PATH_COOKIE` in `auth/cookies.ts`). For a password
+  sign-in the request path *is* the client's choice, so reading it answers the question. A
+  callback's path is `GOOGLE_CALLBACK_URL` — server configuration pinned in Google's console
+  — and says nothing about which base the client calls: with the documented callback under
+  `/api/v1`, the deployed Pulse refreshing at `/api/auth/refresh` was sent no cookie at all,
+  so a sign-in that worked read as a dead session on the very next page load. So
+  `GoogleAuthGuard` records the base on the way past the start route — the only place it is
+  visible, since the strategy redirects from inside `canActivate` and that handler never
+  runs — and the callback reads it back, validated against the two paths the server actually
+  issues. It is cleared once used. `GOOGLE_CALLBACK_URL` is therefore free to use either
+  prefix, which it has to be: one end is pinned in a console and the other moves when Pulse
+  is redeployed.
 - **The `state` parameter is checked, and kept in a cookie** (`auth/oauth-state.store.ts`).
   Without it the callback accepts any authorization code anyone presents, so a crafted
   callback URL completes the *attacker's* sign-in in a victim's browser and everything the
@@ -422,7 +443,14 @@ linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
   `PATCH /user/:id` — would confirm the **new** address, which nobody proved. That is the
   same bypass `UserService.update` clears `email_verified_at` to close, approached from the
   other side, so redemption requires the account to still have `email_verification_tokens.email`
-  (compared case-insensitively). A mismatch is the same generic 400 as everything else.
+  (compared case-insensitively, by `auth/email-address.ts`). A mismatch is the same generic
+  400 as everything else.
+- **And that comparison holds the row while it decides** — the account is re-read
+  `FOR UPDATE` inside the transaction. The check is a read of the address followed by a
+  write that trusts it, and `PATCH /user/:id` commits a new address in its own transaction:
+  unlocked, the interleaving is read old address → admin commits new one → confirm, and the
+  account ends up verified for an address nobody proved. Which is the bypass the comparison
+  was added to close, arrived at from a third side.
 - **Redeeming and confirming are one transaction, and the claim is conditional.**
   `used_at IS NULL` is part of the `UPDATE`, so of two clicks arriving together exactly one
   updates a row — checking `usedAt` in JavaScript first would let both through. And a
@@ -437,6 +465,16 @@ linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
   answers identically whether the address is unknown, pending or already confirmed. Same
   reasoning as signin's generic 401: an honest answer turns a public route into a list of
   who has registered.
+- **`resend-verification` answers before it does the work**, because identical bodies were
+  not enough. Only a pending account did a token write and an HTTP round trip to Resend, so
+  the response took measurably longer for one — and the route answered "does this address
+  have an unconfirmed account here?" in its timing instead of its text. So the request is
+  queued unconditionally and eligibility is decided off the request path. The strict rate
+  limit is what keeps that queue bounded, which is why it needs no worker and no backing
+  store; `onApplicationShutdown` drains it, so a SIGTERM does not lose a link mid-send.
+  `EmailVerificationService.settled()` exists for the tests, which have to wait for work the
+  request is specified not to wait for — a timeout there would be a flaky test dressed up as
+  a passing one.
 - **Changing an email clears `email_verified_at`** (`UserService.update`). Without it the
   whole thing is bypassable — confirm an address you own, then change it to the one you
   want, and the account reads as verified for an address nobody proved. That is the exact
@@ -567,13 +605,27 @@ second copy of the SQL, so there is one definition of the move; it is safe to ru
 finds nothing to do on a database that was migrated properly. Production needs none of this
 — `migrationsRun: true` applies the same migration at boot and records it.
 
-**That migration is written to be resumable**, which is not optional on MySQL: DDL commits as
-it goes, so a `CREATE TABLE` is not undone by a later failure whatever transaction the runner
-thinks it holds. Interrupted halfway, a retry would otherwise die on `table already exists`
-with the hashes still in a column the entity no longer maps. The table is created only if
-absent, the FK added only if absent, the backfill skips users that already have an identity,
-and whether `users.password_hash` still exists is what tells it how far the last attempt got.
-The expensive half — copying hashes — is never repeated.
+**And the step is enforced, not asked for** (`config/legacy-password-column.ts`). A
+documented manual step is not a safeguard when forgetting it destroys data silently, so the
+boot refuses while `users.password_hash` is still there, naming the command. Making that
+possible is why `TypeOrmModule.forRootAsync` has a `dataSourceFactory` in `app.module.ts`:
+Nest's default one is `new DataSource(options).initialize()`, and `initialize()` is *where*
+`synchronize` rewrites the schema, so there is nowhere to stand between connecting and the
+rewrite. The factory connects with `synchronize` off, checks, and only then asks for the
+rewrite. Production passes it with the column already dropped, because `migrationsRun`
+applies the migration inside that same `initialize()`.
+
+**Both migrations are written to be resumable**, which is not optional on MySQL: DDL commits
+as it goes, so a `CREATE TABLE` is not undone by a later failure whatever transaction the
+runner thinks it holds. Interrupted halfway, a retry would otherwise die on `table already
+exists` — and since the migration never recorded itself, every later boot dies the same way.
+In `AuthIdentities` the table is created only if absent, the FK added only if absent, the
+backfill skips users that already have an identity, and whether `users.password_hash` still
+exists is what tells it how far the last attempt got; the expensive half — copying hashes —
+is never repeated. `EmailVerification` is the same shape for a change that carries no data:
+the column is added only if absent, the table is `IF NOT EXISTS`, and the FK is checked
+first. Each has its own copy of the `hasColumn` helper on purpose — a migration is a record
+of what was run, so it must not change meaning because something shared was edited.
 
 5. **Credentials live in `auth_identities`**, with password as one provider among several.
    Not a nullable `password_hash` on `users`: that makes "has no password" and "row not
@@ -673,7 +725,7 @@ Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, re
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
 Profiles, collections and beats are in with ownership checks throughout. Every route is
 versioned under `/api/v1`, and signup confirms the address by mail.
-**Current totals: `pnpm test` 189 unit, `pnpm test:e2e` 56 e2e.** Neither suite needs a live
+**Current totals: `pnpm test` 209 unit, `pnpm test:e2e` 60 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with
