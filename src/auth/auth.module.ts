@@ -10,11 +10,23 @@ import { JwtStrategy } from './strategies/jwt.strategy';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { JwtRefreshStrategy } from './strategies/jwt-refresh.strategy';
 import { RefreshToken } from './entities/refresh-token';
+import { EmailVerificationToken } from './entities/email-verification-token';
+import { EmailVerificationService } from './email-verification.service';
+import { MailModule } from '../mail/mail.module';
+import { AuthIdentity } from './entities/auth-identity';
+import { ExternalIdentityService } from './external-identity.service';
+import { ProfileModule } from '../profile/profile.module';
 
 @Module({
   imports: [
     UserModule,
-    TypeOrmModule.forFeature([RefreshToken]),
+    MailModule,
+    ProfileModule,
+    TypeOrmModule.forFeature([
+      RefreshToken,
+      EmailVerificationToken,
+      AuthIdentity,
+    ]),
 
     JwtModule.registerAsync({
       imports: [ConfigModule],
@@ -32,10 +44,12 @@ import { RefreshToken } from './entities/refresh-token';
   controllers: [AuthController],
   providers: [
     AuthService,
+    EmailVerificationService,
+    ExternalIdentityService,
     JwtStrategy,
     JwtRefreshStrategy,
     { provide: APP_GUARD, useClass: JwtAuthGuard },
   ],
-  exports: [AuthService],
+  exports: [AuthService, EmailVerificationService, ExternalIdentityService],
 })
 export class AuthModule {}

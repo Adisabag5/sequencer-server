@@ -27,11 +27,19 @@ import { BEARER_SCHEME } from '../config/swagger';
 export class ProfileController {
   constructor(private readonly profileService: ProfileService) {}
 
-  @ApiOperation({ summary: "The caller's own profile" })
+  @ApiOperation({
+    summary: "The caller's own profile",
+    description:
+      'Carries `emailVerified`, which the lookup by username does not: it is ' +
+      'an account fact, and this is the only route whose caller owns the ' +
+      'account. Read it fresh rather than from the token — the token keeps ' +
+      'whatever was true when it was issued, and a nag that outlived the ' +
+      'confirmation by 15 minutes would look like the link had not worked.',
+  })
   @ApiOkResponse({ type: Profile })
   @Get('me')
   findMine(@CurrentUser() user: AuthenticatedUser) {
-    return this.profileService.findByUserId(user.id);
+    return this.profileService.findMine(user.id);
   }
 
   @ApiOperation({

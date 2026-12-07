@@ -1,13 +1,16 @@
 import { plainToInstance } from 'class-transformer';
 import {
+  IsEmail,
   IsEnum,
   IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
+  IsUrl,
   MinLength,
   Max,
   Min,
+  ValidateIf,
   validateSync,
 } from 'class-validator';
 
@@ -81,6 +84,64 @@ export class EnvironmentVariables {
   @IsString()
   @IsNotEmpty()
   CLIENT_DIST?: string;
+
+  /**
+   * Resend's API key, and the switch that decides whether mail actually leaves.
+   *
+   * Optional on purpose: unset, MailService logs what it would have sent and
+   * returns. Every dev machine and both test suites run that way, which is
+   * what keeps signup — which sends a verification mail — from depending on a
+   * network and a paid account.
+   */
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  RESEND_API_KEY?: string;
+
+  /**
+   * The From address, and APP_URL the origin a verification link points at.
+   *
+   * Both are only *conditionally* optional: required the moment
+   * RESEND_API_KEY is set, because mail that leaves with no From is rejected
+   * by the provider and a link with no origin is unclickable. Validating them
+   * together is the difference between failing at boot and discovering it from
+   * the first person who cannot confirm their address.
+   */
+  @ValidateIf((env: EnvironmentVariables) => env.RESEND_API_KEY !== undefined)
+  @IsEmail()
+  MAIL_FROM?: string;
+
+  @ValidateIf(
+    (env: EnvironmentVariables) =>
+      env.RESEND_API_KEY !== undefined || env.GOOGLE_CLIENT_ID !== undefined,
+  )
+  @IsUrl({ require_tld: false, require_protocol: true })
+  APP_URL?: string;
+
+  /**
+   * Google sign-in. All three or none: the routes are registered only when the
+   * id and secret are both present (see GoogleAuthModule), and the callback URL
+   * has to match what is registered in the Google console exactly.
+   *
+   * GOOGLE_CALLBACK_URL is explicit rather than derived from APP_URL, because
+   * it is on the *API* and APP_URL is on the client. They are the same origin in
+   * production and different ones in development, so deriving it would work in
+   * exactly one environment and fail confusingly in the other. APP_URL is also
+   * required once this is set — it is where the callback sends the browser.
+   */
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  GOOGLE_CLIENT_ID?: string;
+
+  @ValidateIf((env: EnvironmentVariables) => env.GOOGLE_CLIENT_ID !== undefined)
+  @IsString()
+  @IsNotEmpty()
+  GOOGLE_CLIENT_SECRET?: string;
+
+  @ValidateIf((env: EnvironmentVariables) => env.GOOGLE_CLIENT_ID !== undefined)
+  @IsUrl({ require_tld: false, require_protocol: true })
+  GOOGLE_CALLBACK_URL?: string;
 
   /**
    * How many reverse proxies sit in front of the app — 1 behind the nginx in

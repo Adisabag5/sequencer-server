@@ -9,6 +9,7 @@ import { UserService } from '../user/user.service';
 import { CreateUserDto } from '../user/dto/create-user.dto';
 import { User } from '../user/entities/user.entity';
 import { RefreshToken, RevokeReason } from './entities/refresh-token';
+import { EmailVerificationService } from './email-verification.service';
 
 export interface AuthResponse {
   access_token: string;
@@ -28,21 +29,33 @@ export class AuthService {
     private readonly config: ConfigService,
     @InjectRepository(RefreshToken)
     private readonly refreshRepo: Repository<RefreshToken>,
+    private readonly emailVerification: EmailVerificationService,
   ) {}
 
   async signIn(email: string, password: string): Promise<AuthSession> {
-    const user = await this.userService.findByEmail(email);
+    // One lookup for the account *and* its password hash, which now lives on
+    // the PASSWORD row in auth_identities rather than on the user. null covers
+    // three cases on purpose — no such address, no password identity (a
+    // Google-only account), and a row with no hash — because signin must not
+    // tell them apart any more than it tells apart a wrong password.
+    const found = await this.userService.findForPasswordLogin(email);
     const passwordMatches =
-      user !== null && (await bcrypt.compare(password, user.passwordHash));
+      found !== null && (await bcrypt.compare(password, found.passwordHash));
 
     if (!passwordMatches)
       throw new UnauthorizedException('Invalid credentials');
 
-    return this.startSession(user);
+    return this.startSession(found.user);
   }
 
   async signup(createUserDto: CreateUserDto): Promise<AuthSession> {
     const user = await this.userService.create(createUserDto);
+
+    // Awaited, but it cannot fail the signup: sendTo swallows its own errors,
+    // because the account already exists at this point and answering 500 would
+    // tell the caller they have no account when they do. The address is left
+    // unconfirmed and a resend is one request away.
+    await this.emailVerification.sendTo(user);
 
     return this.startSession(user);
   }
@@ -97,6 +110,16 @@ export class AuthService {
     });
 
     return result.affected ?? 0;
+  }
+
+  /**
+   * A session for a user who was authenticated somewhere else — by Google, by
+   * Apple. Exposes startSession without making it public: the caller has
+   * already done the proving, and everything downstream of here is identical to
+   * a password sign-in, which is the point of having one session model.
+   */
+  startSessionFor(user: User): Promise<AuthSession> {
+    return this.startSession(user);
   }
 
   private async startSession(user: User): Promise<AuthSession> {

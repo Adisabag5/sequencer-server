@@ -26,6 +26,7 @@ depends on it, and no task needs it: every rule that affects code is in this fil
 
 Node 24 LTS (`.nvmrc`) · TypeScript 5.7 (ESM `nodenext`, `strictNullChecks` on, `noImplicitAny` off)
 NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger` 11 · `bcrypt`
+· `passport-google-oauth20`
 · `class-transformer` +
 `class-validator` · `@nestjs/jwt` + `@nestjs/passport` + `passport-jwt` · Jest + Supertest
 · pnpm 10.33 (pinned via `packageManager`)
@@ -43,6 +44,7 @@ NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger`
 | typecheck everything | `pnpm typecheck` (or `npx tsc --noEmit`; `pnpm build` skips `*.spec.ts`) |
 | scaffold | `nest g resource <name>` |
 | promote/demote a user | `pnpm set-role <email> <ADMIN\|USER>` |
+| move dev password hashes into `auth_identities` | `pnpm backfill-identities` — **once, before the first `start:dev`** after the identities change |
 | run pending migrations | `pnpm migration:run` |
 | list migration state | `pnpm migration:show` |
 | undo the last migration | `pnpm migration:revert` |
@@ -75,6 +77,8 @@ src/
     data-source.ts         for the TypeORM CLI only — the app uses forRootAsync
     throttle.ts            the default budget and the strict auth one
     payload.ts             the beat data cap and the JSON body limit, which must agree
+    verification.ts        the verification token's size and 24h lifetime
+    load-dotenv.ts         reads .env for the decisions made BEFORE ConfigModule exists
     cors.ts                loopback only when NODE_ENV is development or test
     swagger.ts             DOCS_PATH + the Bearer/cookie schemes; dev and test only
   common/
@@ -84,9 +88,24 @@ src/
     dto/page-meta.dto.ts               the documented `meta`; implements PageMeta
     decorators/api-paginated-response.decorator.ts   documents {items, meta}
   scripts/set-role.ts      promote/demote out of band; app context, no HTTP listener
+  scripts/backfill-password-identities.ts   runs the identities migration's up() against a
+                           dev database, which migrations do not manage
+  mail/                    MailService — Resend over fetch; a logged NO-OP without an
+                           API key, which is what lets signup send mail in tests
   auth/                    module, controller, service, dto/, entities/, plus:
     cookies.ts             REFRESH_COOKIE name + httpOnly/SameSite/Path options
+    email-verification.service.ts   issues/redeems the confirmation links
     entities/refresh-token.ts   one row per session; sha256 hash, expiry, revoked_at/reason
+    entities/email-verification-token.ts   same shape; sha256 hash, expiry, used_at
+    entities/auth-identity.ts   one row per provider; the password hash lives HERE
+    enums/auth-provider.enum.ts   AuthProvider.PASSWORD | GOOGLE (APPLE comes later)
+    external-identity.service.ts   links/creates from a provider profile — the GATE
+    oauth-state.store.ts    the OAuth `state`, in a cookie — no session store
+    google-auth.module.ts   DYNAMIC: registers the routes only if the creds exist;
+                            registered from AppModule, and imports AuthModule
+    google-auth.controller.ts   GET /auth/google + /callback; redirects, no token in URL
+    strategies/google.strategy.ts   'google' — the OAuth dance, nothing else
+    guards/google-auth.guard.ts     named, so a test can override it
     strategies/jwt.strategy.ts          'jwt' — Bearer header, access secret
     strategies/jwt-refresh.strategy.ts  'jwt-refresh' — reads the cookie, refresh secret
     guards/jwt-auth.guard.ts            the global guard; lets @Public() through
@@ -94,11 +113,13 @@ src/
     decorators/           @Public(), @CurrentUser() -> {id,email,role}
     enums/roles.enum.ts   Role.ADMIN / Role.USER
   profile/                 entity: 1:1 User, unique username. Service allocates the username.
+                           findMine() attaches emailVerified; findByUserId() does not.
   collection/              entity: unique (user_id, name). Every method scoped by userId.
   beat/                    entity: json `data`. Service checks ownership, data.version, size.
   user/                    the DB-backed "learn persistence" module.
-                           user.service: findByEmail() returns null, never 404 — login needs that.
-                           user.entity: @Exclude() on passwordHash; role enum column.
+                           user.service: findByEmail() returns null, never 404 — login needs that;
+                           findForPasswordLogin() returns the user AND the hash, or null.
+                           user.entity: NO password_hash — see auth/entities/auth-identity.ts.
 test/                      app.e2e-spec.ts and auth.e2e-spec.ts; neither needs a live DB
 Dockerfile                 two-stage image (build, then dist + prod deps only)
 docker-compose.yml         Traefik (TLS) + app + MySQL 8.4; only Traefik publishes a port.
@@ -120,7 +141,11 @@ ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron
 | POST | `/api/v1/auth/signin` | AuthService.signIn | `@Public()`; **200** (nothing created); 401 on bad credentials |
 | POST | `/api/v1/auth/refresh` | AuthService.refresh | `@Public()` + `JwtRefreshGuard`; **200**; rotates the cookie |
 | POST | `/api/v1/auth/signout` | AuthService.signOut | cookie-authenticated; revokes **this** session only |
-| GET | `/api/v1/profiles/me` | ProfileService.findByUserId | own profile |
+| POST | `/api/v1/auth/verify-email` | EmailVerificationService.verify | `@Public()`; **200**; one 400 for unknown/expired/used |
+| POST | `/api/v1/auth/resend-verification` | resendTo | `@Public()`; **200** whatever the address; strict budget |
+| GET | `/api/v1/auth/google` | GoogleAuthGuard | `@Public()`; 302 to Google. **Only if configured** |
+| GET | `/api/v1/auth/google/callback` | ExternalIdentityService.signIn | `@Public()`; **302** + refresh cookie; 401/409 |
+| GET | `/api/v1/profiles/me` | ProfileService.findMine | own profile, **plus `emailVerified`** |
 | PATCH | `/api/v1/profiles/me` | update | 409 if the username is taken |
 | GET | `/api/v1/profiles/:username` | findByUsername | 404 if missing |
 | POST | `/api/v1/collections` | CollectionService.create | 409 on a duplicate name for that user |
@@ -252,8 +277,12 @@ which JavaScript cannot set, so those two cannot be driven from the page.
 
 `ThrottlerGuard` is an `APP_GUARD`, so a new controller is limited the moment it exists and
 opening a hole is an explicit `@SkipThrottle()` — same reasoning as `JwtAuthGuard`. Two
-budgets, both per client IP (`config/throttle.ts`): 120/min default, and 10/min on `signup`
-and `signin` (then blocked for 5 minutes). Over the limit is a **429**, returned before the
+budgets, both per client IP (`config/throttle.ts`): 120/min default, and 10/min on `signup`,
+`signin` and `resend-verification` (then blocked for 5 minutes). `resend-verification` is on
+the strict one because it makes the server send mail on demand — the only route here that
+costs money and can be aimed at someone else's inbox. `verify-email` keeps the default: the
+token is 32 random bytes, so there is nothing worth guessing, and a tight budget would only
+punish someone clicking a stale link twice. Over the limit is a **429**, returned before the
 credential check runs. `refresh` keeps the default budget deliberately — it fires on every
 page load, and reuse detection punishes a replayed token far more precisely.
 `GET /api/health` is exempt, because monitoring polls it on a fixed interval.
@@ -297,6 +326,135 @@ revocation, and therefore a real `signout`, possible at all.
 - `signOut` revokes only the presented session; `revokeAllForUser()` is for password changes
   and reuse detection.
 
+**Password is a provider, not a special case.** `AuthService.signIn` asks
+`UserService.findForPasswordLogin(email)` for the user *and* the hash in one call, and gets
+`null` for three different situations on purpose: no such address, no `PASSWORD` identity (a
+Google-only account), and an identity with no hash. Signin must no more distinguish those
+than it distinguishes a wrong password — otherwise it answers "does this person sign in with
+Google?" to anyone who asks.
+
+The password identity is written with **one upsert**, never read-then-insert:
+`(user_id, provider)` is unique, so two first-time password writes racing would both see no
+row, both insert, and the loser would get a duplicate-key 500 instead of a password change.
+`UserService.update` runs the account row and the credential in **one transaction** for the
+same kind of reason — separately, a failed password write left the address changed and its
+verification cleared on a request that reported failure. The bcrypt hash is computed *before*
+the transaction opens: 10 rounds is ~100ms of deliberate CPU, and spending it with a row
+locked buys nothing.
+
+`UserService` owns the password identity (`setPassword`, and creating it inside `create`'s
+transaction), and `AuthIdentity` is registered with `TypeOrmModule.forFeature` in
+**UserModule** rather than only AuthModule. Reaching for AuthModule instead would be a
+cycle: AuthModule already imports UserModule.
+
+## Google sign-in
+
+`GET /auth/google` redirects to Google; the callback ends with **our own** session — an
+access token and a rotating refresh cookie, identical to a password sign-in. Google's token
+is never stored or passed around: one session model, one revocation path.
+
+`ExternalIdentityService` holds every decision and is provider-agnostic, so Apple adds a
+strategy and changes nothing here. Three paths:
+
+1. **Known identity** — seen this provider subject before, sign in. It deliberately does
+   *not* re-check the provider's `email_verified` here; the link was established once, and
+   re-deciding it every sign-in would lock someone out over a change at Google.
+2. **Known email, new identity** — link the two, **but only if our account's address is
+   confirmed**. If not, 409. This single check is what the whole email-verification task
+   existed to make possible: registering with someone else's address and waiting for them
+   to use Google is a known account-takeover path.
+3. **Unknown email** — create the account, with no password identity at all, and set
+   `email_verified_at` from the provider's claim. Nagging someone to confirm an address
+   Google just confirmed would be theatre, and leaving it null would trip the gate above if
+   they later link Apple.
+
+- **Matched on the provider's `sub`, never the email.** An address can move between Google
+  accounts; the subject cannot, so matching on email would eventually hand one person's
+  account to another.
+- **`emailVerified` is `=== true`, not truthy and not defaulted.** An absent or unexpected
+  claim reads as *not verified* — failing closed costs a refused sign-in someone will
+  report, while failing open reopens the takeover path.
+- **The callback redirects with no access token in the URL.** Appending one as a query
+  param or a fragment puts a live credential in browser history, the `Referer` header and
+  anything logging in between. Only the httpOnly cookie crosses; the client then calls
+  `POST /auth/refresh`, which it already does on every page load.
+- **The `state` parameter is checked, and kept in a cookie** (`auth/oauth-state.store.ts`).
+  Without it the callback accepts any authorization code anyone presents, so a crafted
+  callback URL completes the *attacker's* sign-in in a victim's browser and everything the
+  victim then saves is the attacker's to read. passport's own store keeps state in
+  `req.session`, and this app has no session middleware by design — so the store is
+  replaced with one that uses an httpOnly cookie scoped to the callback path, single-use,
+  compared in constant time. **Its method arities are load-bearing**: `passport-oauth2`
+  dispatches on `store.length` and `verify.length` to decide what to pass, so a spec pins
+  them at 3 and 4.
+- **`GoogleAuthModule` is a dynamic module**, registering the controller and strategy only
+  when `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are both set. It has to be a
+  registration decision, not a runtime check: `passport-google-oauth20` throws on an empty
+  `clientID`, so a strategy built without credentials fails the whole boot. Unconfigured,
+  the routes 404 — the honest answer.
+- **It is registered from `AppModule`, and imports `AuthModule`** — not registered inside
+  `AuthModule`. The controller needs `ExternalIdentityService`, and a provider is visible
+  only to a module that *imports* the one exporting it; being imported *by* that module
+  gives it nothing. Inside `AuthModule` it could not import back without a cycle, so a
+  configured boot died with "Nest can't resolve dependencies of the GoogleAuthController"
+  while every unconfigured machine — every dev box, both suites, CI — stayed green. A spec
+  now compiles the *configured* module, mocking only the database connection and passport's
+  options so that a missing provider is an error rather than a mock.
+- **`register()` loads `.env` itself** (`config/load-dotenv.ts`). A `static register()` runs
+  while the module graph is being built, before `ConfigModule` is instantiated, so
+  `process.env` holds only what the shell exported: credentials put in `.env` the normal way
+  were invisible and the routes silently did not exist. An already-set variable always wins,
+  matching `@nestjs/config`, so the registration decision and `validateEnv` cannot be made
+  from different values.
+- `GoogleAuthGuard` is a named class rather than `AuthGuard('google')` inline, because that
+  call returns a new class each time and leaves nothing for `overrideGuard()` to target.
+
+## Email verification
+
+Signup mails a confirmation link; `POST /auth/verify-email` redeems it and sets
+`users.email_verified_at`. **An unverified account works completely normally** — that was
+the explicit call. Blocking is safer and worse to use, and it is not what the verification
+is *for*: the point is to have a provable address before a Google or Apple identity is
+linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
+
+- **The token is bound to the address it was mailed to**, not just to the user row. Without
+  that, a link outstanding while the address changes — an admin edit through
+  `PATCH /user/:id` — would confirm the **new** address, which nobody proved. That is the
+  same bypass `UserService.update` clears `email_verified_at` to close, approached from the
+  other side, so redemption requires the account to still have `email_verification_tokens.email`
+  (compared case-insensitively). A mismatch is the same generic 400 as everything else.
+- **Redeeming and confirming are one transaction, and the claim is conditional.**
+  `used_at IS NULL` is part of the `UPDATE`, so of two clicks arriving together exactly one
+  updates a row — checking `usedAt` in JavaScript first would let both through. And a
+  failure between burning the token and setting `email_verified_at` rolls both back, rather
+  than spending the link and leaving the address unconfirmed with nothing to retry with.
+- **The token is a row, not a JWT** (`email_verification_tokens`), the same shape as
+  `refresh_tokens` and for the same reason: a link sitting in a mailbox is a bearer
+  credential. Only a sha256 hash is stored, `used_at` makes it single-use, and it expires
+  in 24h (`config/verification.ts`). A JWT with those properties needs a revocation table
+  anyway, at which point the table *is* the design.
+- **Unknown, expired and already-used all return the same 400**, and `resend-verification`
+  answers identically whether the address is unknown, pending or already confirmed. Same
+  reasoning as signin's generic 401: an honest answer turns a public route into a list of
+  who has registered.
+- **Changing an email clears `email_verified_at`** (`UserService.update`). Without it the
+  whole thing is bypassable — confirm an address you own, then change it to the one you
+  want, and the account reads as verified for an address nobody proved. That is the exact
+  takeover path this exists to close, so the reset lives next to the assignment.
+- **Mail is a no-op without `RESEND_API_KEY`**, logging what it would have sent. This is
+  load-bearing, not a convenience: signup sends mail, so a mail layer that threw or hung
+  without a provider would make signup — and most of the suite — need a network and a paid
+  account. `MailService` never throws at its caller either; the account exists by the time
+  it runs, and a 500 would tell someone they have no account when they do.
+- Sent through `fetch`, not the `resend` SDK. One HTTP POST does not need a dependency, and
+  this way the whole protocol is readable in `mail.service.ts`.
+- **Every send carries a 5s deadline** (`AbortSignal.timeout`). `fetch` has no default
+  timeout, and signup awaits this call *after* committing the account: a provider that
+  accepts the connection and then says nothing would leave someone waiting on a response
+  for an account that already exists, and they would assume signup failed and try again. A
+  missed deadline is logged as itself — not as "could not reach Resend" — and costs
+  nothing but a resend.
+
 Login rules that look wrong but aren't: `findByEmail` returns `null` instead of throwing
 404, and both "unknown email" and "wrong password" return the **same** generic 401.
 Distinguishable answers would make the route an account-enumeration oracle. For the same
@@ -334,13 +492,32 @@ since it is exactly the kind of thing that breaks silently.
 
 ## Data model
 
-`users`: `id` bigint PK auto · `email` varchar(100) unique · `password_hash` · `role` enum
-(`ADMIN`/`USER`, default `USER`) · `created_at`
+`users`: `id` bigint PK auto · `email` varchar(100) unique · `role` enum
+(`ADMIN`/`USER`, default `USER`) · `email_verified_at` (null) · `created_at`
+
+**No `password_hash` on `users`.** Credentials live in `auth_identities`, one row per
+provider, so an account with no password at all is representable — which is what a
+Google-only user is. `@Exclude()` and `@ApiHideProperty()` moved there with the hash.
+
+`email_verified_at` is a timestamp rather than a flag because "when" answers questions a
+boolean cannot, and a boolean is one `!== null` away. Responses expose only the boolean.
 
 `role` is **not** on `CreateUserDto` (nor on `UpdateUserDto`, which derives from it) on
 purpose: signup is public, so a settable role would let anyone mint an admin, and
 `forbidNonWhitelisted` turns a client-sent `role` into a 400. It comes from the column
 default; promoting is out of band, via `pnpm set-role`.
+
+`auth_identities`: `id` · `user_id` FK→users (CASCADE) · `provider` enum (`PASSWORD`) ·
+`provider_user_id` varchar(255) (null for password) · `password_hash` varchar(255) (null for
+every external provider) · `created_at`. Unique on `(user_id, provider)` — you cannot have
+two passwords — and on `(provider, provider_user_id)`, so two users cannot claim one Google
+account. The second index tolerates every password row sharing a NULL `provider_user_id`
+because **MySQL counts NULLs in a unique index as distinct from each other**.
+
+`email_verification_tokens`: `id` · `user_id` FK→users (CASCADE) · `token_hash` varchar(64)
+unique · `email` varchar(100) · `expires_at` · `used_at` (null) · `created_at`. One row per
+link ever mailed. `email` is the address the link was sent to, and redemption requires the
+account to still have it — a token proves something about an address, not about a row.
 
 `profiles`: `id` · `user_id` unique FK→users (CASCADE) · `username` unique varchar(30),
 lowercase/digits/underscore · `display_name` · `bio` (280, null) · `avatar_url` (null) ·
@@ -380,6 +557,27 @@ caller's id and throws `ForbiddenException` on someone else's row.
 3. **A beat belongs to exactly one collection** (`collection_id`, nullable while unfiled).
    No join table, no multi-collection membership.
 4. **Pagination** is `{items, meta}`; the frontend is built against it.
+**Development databases need one manual step for this change.** `synchronize: true` rewrites
+the schema to match the entities on every boot, and `users.password_hash` is no longer on the
+entity — so the first `pnpm start:dev` after pulling it would **drop that column, and the
+hashes with it**, before anything copied them. The accounts survive and their passwords do
+not, and the symptom is a correct password being refused with nothing in the log. So:
+`pnpm backfill-identities` once, first. It runs the migration's own `up()` rather than a
+second copy of the SQL, so there is one definition of the move; it is safe to run twice and
+finds nothing to do on a database that was migrated properly. Production needs none of this
+— `migrationsRun: true` applies the same migration at boot and records it.
+
+**That migration is written to be resumable**, which is not optional on MySQL: DDL commits as
+it goes, so a `CREATE TABLE` is not undone by a later failure whatever transaction the runner
+thinks it holds. Interrupted halfway, a retry would otherwise die on `table already exists`
+with the hashes still in a column the entity no longer maps. The table is created only if
+absent, the FK added only if absent, the backfill skips users that already have an identity,
+and whether `users.password_hash` still exists is what tells it how far the last attempt got.
+The expensive half — copying hashes — is never repeated.
+
+5. **Credentials live in `auth_identities`**, with password as one provider among several.
+   Not a nullable `password_hash` on `users`: that makes "has no password" and "row not
+   written yet" the same state, and there is nowhere to put a provider's subject id.
 
 ## Config
 
@@ -391,7 +589,8 @@ fails startup instead of surfacing as a connection error later. **Never print or
 Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NAME` ·
 `JWT_SECRET` (≥32) `JWT_EXPIRES_IN` · `JWT_REFRESH_SECRET` (≥32, **different**)
 `JWT_REFRESH_EXPIRES_IN` · `CORS_ORIGIN` (comma-separated; `credentials: true` forbids `*`)
-· optional `CLIENT_DIST`, `TRUST_PROXY`.
+· optional `CLIENT_DIST`, `TRUST_PROXY`, `RESEND_API_KEY`, `MAIL_FROM`, `APP_URL`,
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`.
 
 - The `DB_` prefix exists because `@nestjs/config` does **not** override variables already
   present in the environment, so an unprefixed name could lose to the OS or CI.
@@ -415,6 +614,19 @@ Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NA
   `config/data-source.ts`, which takes the same `.env`, so the two cannot disagree.
 - Because development uses `synchronize`, the dev database's `migrations` table stays empty.
   Expected, not a problem.
+- **`MAIL_FROM` and `APP_URL` are only *conditionally* optional** — `@ValidateIf` makes both
+  required the moment `RESEND_API_KEY` is set. Mail with no `From` is refused by the
+  provider and a link with no origin is unclickable, and both of those are things to learn
+  at boot rather than from the first person who cannot confirm their address.
+- `APP_URL` is deliberately not taken from `CORS_ORIGIN`'s first entry. That list is about
+  who may *call* the API; adding an origin to it should not silently change where a mailed
+  link points.
+- The three `GOOGLE_*` keys are all-or-none, same `@ValidateIf` trick, and `APP_URL` becomes
+  required once they are set. **`GOOGLE_CALLBACK_URL` is explicit rather than derived from
+  `APP_URL`**: it is on the API and `APP_URL` is on the client, which are one origin in
+  production and two in development — deriving it would work in exactly one environment.
+  It must also match an authorised redirect URI in the Google console character for
+  character, or Google answers `redirect_uri_mismatch`.
 
 ## Errors
 
@@ -459,8 +671,9 @@ strings.
 
 Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, real tests, and
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
-Profiles, collections and beats are in with ownership checks throughout.
-**Current totals: `pnpm test` 110 unit, `pnpm test:e2e` 29 e2e.** Neither suite needs a live
+Profiles, collections and beats are in with ownership checks throughout. Every route is
+versioned under `/api/v1`, and signup confirms the address by mail.
+**Current totals: `pnpm test` 189 unit, `pnpm test:e2e` 56 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with
@@ -471,7 +684,7 @@ database backups. `DEPLOY.md` is the runbook. Deliberately **one app replica** �
 `migrationsRun` at boot and in-memory rate-limit
 counters both assume a single instance.
 
-Not done, and the obvious next step: API **versioning**.
+Not done, and the obvious next step: Apple sign-in.
 
 **CI** (`.github/workflows/ci.yml`) runs on every PR and every push to `main`: install,
 `lint:check`, `typecheck`, both suites, `build`. No MySQL, no `.env`. It must stay
