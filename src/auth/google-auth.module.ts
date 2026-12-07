@@ -2,6 +2,8 @@ import { DynamicModule, Logger, Module } from '@nestjs/common';
 import { GoogleAuthController } from './google-auth.controller';
 import { GoogleStrategy } from './strategies/google.strategy';
 import { GoogleAuthGuard } from './guards/google-auth.guard';
+import { AuthModule } from './auth.module';
+import { loadDotEnvOnce } from '../config/load-dotenv';
 
 /**
  * Registers the Google routes, or doesn't.
@@ -18,13 +20,28 @@ import { GoogleAuthGuard } from './guards/google-auth.guard';
  *
  * It reads `process.env` directly, which is otherwise against the rules here.
  * It has to: module registration happens while the injector is being built, so
- * there is no ConfigService to ask yet. `validateEnv` still governs the values
- * — this only asks whether they are present at all, and anything malformed
- * fails the boot a moment later with a better message than this could give.
+ * there is no ConfigService to ask yet — which is also why it has to load
+ * `.env` itself first; see `config/load-dotenv.ts`. `validateEnv` still governs
+ * the values — this only asks whether they are present at all, and anything
+ * malformed fails the boot a moment later with a better message than this
+ * could give.
+ *
+ * **Registered from AppModule, not from AuthModule.** The controller needs
+ * ExternalIdentityService, and a provider is only visible to a module that
+ * imports the module exporting it — being *imported by* that module gives it
+ * nothing. Registered inside AuthModule it therefore cannot import AuthModule
+ * back without a cycle, and a configured boot died with "Nest can't resolve
+ * dependencies of the GoogleAuthController". Unconfigured, nothing is injected
+ * and the error never appeared, so the whole suite stayed green.
  */
 @Module({})
 export class GoogleAuthModule {
   static register(): DynamicModule {
+    // Before `process.env` is worth reading. @nestjs/config has not run yet at
+    // this point in the boot, so without this the credentials are invisible
+    // unless the shell exported them — and the routes vanish silently.
+    loadDotEnvOnce();
+
     const configured = Boolean(
       process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET,
     );
@@ -42,6 +59,8 @@ export class GoogleAuthModule {
 
     return {
       module: GoogleAuthModule,
+      // AuthModule exports ExternalIdentityService, which the controller takes.
+      imports: [AuthModule],
       controllers: [GoogleAuthController],
       providers: [GoogleStrategy, GoogleAuthGuard],
     };

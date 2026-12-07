@@ -77,6 +77,7 @@ src/
     throttle.ts            the default budget and the strict auth one
     payload.ts             the beat data cap and the JSON body limit, which must agree
     verification.ts        the verification token's size and 24h lifetime
+    load-dotenv.ts         reads .env for the decisions made BEFORE ConfigModule exists
     cors.ts                loopback only when NODE_ENV is development or test
     swagger.ts             DOCS_PATH + the Bearer/cookie schemes; dev and test only
   common/
@@ -98,7 +99,9 @@ src/
     entities/auth-identity.ts   one row per provider; the password hash lives HERE
     enums/auth-provider.enum.ts   AuthProvider.PASSWORD | GOOGLE (APPLE comes later)
     external-identity.service.ts   links/creates from a provider profile — the GATE
-    google-auth.module.ts   DYNAMIC: registers the routes only if the creds exist
+    oauth-state.store.ts    the OAuth `state`, in a cookie — no session store
+    google-auth.module.ts   DYNAMIC: registers the routes only if the creds exist;
+                            registered from AppModule, and imports AuthModule
     google-auth.controller.ts   GET /auth/google + /callback; redirects, no token in URL
     strategies/google.strategy.ts   'google' — the OAuth dance, nothing else
     guards/google-auth.guard.ts     named, so a test can override it
@@ -370,12 +373,34 @@ strategy and changes nothing here. Three paths:
   param or a fragment puts a live credential in browser history, the `Referer` header and
   anything logging in between. Only the httpOnly cookie crosses; the client then calls
   `POST /auth/refresh`, which it already does on every page load.
+- **The `state` parameter is checked, and kept in a cookie** (`auth/oauth-state.store.ts`).
+  Without it the callback accepts any authorization code anyone presents, so a crafted
+  callback URL completes the *attacker's* sign-in in a victim's browser and everything the
+  victim then saves is the attacker's to read. passport's own store keeps state in
+  `req.session`, and this app has no session middleware by design — so the store is
+  replaced with one that uses an httpOnly cookie scoped to the callback path, single-use,
+  compared in constant time. **Its method arities are load-bearing**: `passport-oauth2`
+  dispatches on `store.length` and `verify.length` to decide what to pass, so a spec pins
+  them at 3 and 4.
 - **`GoogleAuthModule` is a dynamic module**, registering the controller and strategy only
   when `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are both set. It has to be a
   registration decision, not a runtime check: `passport-google-oauth20` throws on an empty
   `clientID`, so a strategy built without credentials fails the whole boot. Unconfigured,
-  the routes 404 — the honest answer — and it reads `process.env` directly because module
-  registration happens before there is a ConfigService to ask.
+  the routes 404 — the honest answer.
+- **It is registered from `AppModule`, and imports `AuthModule`** — not registered inside
+  `AuthModule`. The controller needs `ExternalIdentityService`, and a provider is visible
+  only to a module that *imports* the one exporting it; being imported *by* that module
+  gives it nothing. Inside `AuthModule` it could not import back without a cycle, so a
+  configured boot died with "Nest can't resolve dependencies of the GoogleAuthController"
+  while every unconfigured machine — every dev box, both suites, CI — stayed green. A spec
+  now compiles the *configured* module, mocking only the database connection and passport's
+  options so that a missing provider is an error rather than a mock.
+- **`register()` loads `.env` itself** (`config/load-dotenv.ts`). A `static register()` runs
+  while the module graph is being built, before `ConfigModule` is instantiated, so
+  `process.env` holds only what the shell exported: credentials put in `.env` the normal way
+  were invisible and the routes silently did not exist. An already-set variable always wins,
+  matching `@nestjs/config`, so the registration decision and `validateEnv` cannot be made
+  from different values.
 - `GoogleAuthGuard` is a named class rather than `AuthGuard('google')` inline, because that
   call returns a new class each time and leaves nothing for `overrideGuard()` to target.
 
@@ -643,7 +668,7 @@ Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, re
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
 Profiles, collections and beats are in with ownership checks throughout. Every route is
 versioned under `/api/v1`, and signup confirms the address by mail.
-**Current totals: `pnpm test` 157 unit, `pnpm test:e2e` 51 e2e.** Neither suite needs a live
+**Current totals: `pnpm test` 189 unit, `pnpm test:e2e` 56 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with
