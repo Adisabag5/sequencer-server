@@ -36,7 +36,7 @@ Pulse is two GitHub repos, and only one of them runs on the VPS.
 Both are public, so the VPS clones over HTTPS with no credentials:
 
 ```bash
-git clone https://github.com/Adisabag5/sequencer-server.git /opt/pulse/server
+git clone https://github.com/Adisabag5/sequencer-server.git /home/adi/pulse
 ```
 
 If either is ever made private, a **read-only deploy key** per repo is the right answer
@@ -423,7 +423,7 @@ straight through. On that environment:
 |---|---|---|
 | `DEPLOY_HOST` | secret | the VPS, hostname or IP |
 | `DEPLOY_USER` | secret | the deploy user, not root |
-| `DEPLOY_PATH` | secret | where this repo is cloned on the box, e.g. `/opt/pulse/sequencer-server` |
+| `DEPLOY_PATH` | secret | where this repo is cloned on the box — `/home/adi/pulse` on the current VPS, which is what `docker compose ls` reports as the project's config path |
 | `DEPLOY_SSH_KEY` | secret | the **private** half of a keypair whose public half is in that user's `authorized_keys`. Its own key, not yours — this one is revocable without locking you out |
 | `DEPLOY_SSH_KNOWN_HOSTS` | secret | `ssh-keyscan -H <host>` run from a machine you trust, pasted whole |
 | `DEPLOY_DOMAIN` | **variable** | `pulse.example.com`, for the health poll. A variable, not a secret: it is on every certificate the site serves |
@@ -432,6 +432,40 @@ Environment secrets rather than repository secrets, so nothing else in this repo
 the box. `DEPLOY_SSH_KNOWN_HOSTS` exists instead of `StrictHostKeyChecking=no`: without a
 pinned host key the runner accepts whatever answers on port 22, which is the one thing an
 SSH deploy ought to be certain about.
+
+Check it rather than assume it, because each half fails silently in its own way. A missing
+secret is not reported as a missing secret: the value expands to nothing, `ssh` is left
+without a destination, and the job dies with its usage text and exit 255. A missing
+reviewer rule is quieter still — the deploy just runs, unattended, which is the one thing
+the gate exists to prevent.
+
+```bash
+gh secret list --env production
+gh variable list --env production
+gh api repos/Adisabag5/sequencer-server/environments/production \
+  --jq '[.protection_rules[] | select(.type=="required_reviewers") | .reviewers[].reviewer.login]'
+```
+
+Five names from the first, one from the second, and your own login from the third.
+
+Ask for the `required_reviewers` rule **by name**, rather than checking that
+`protection_rules` is non-empty. A wait timer is a protection rule too, and so is a branch
+rule, so a non-empty array is just as consistent with a deploy that pauses for a minute
+and then proceeds with nobody having approved anything. `[]` from that query means the
+gate is missing however many rules the environment has.
+
+Add the reviewer in the UI: Settings → Environments → production → **Required
+reviewers**, ticked, with yourself added. Leave **Prevent self-review** unticked — you are
+both the only reviewer and the only author, so preventing it would gate every deploy on a
+person who does not exist.
+
+There is deliberately no `gh api` one-liner here. `PUT /environments/{name}` replaces the
+whole environment rather than patching it, and every control lives in that one body: the
+reviewer list, `prevent_self_review`, the wait timer, the branch policy. A command short
+enough to paste is therefore a command that silently drops whichever of them it does not
+mention — it can remove a reviewer, re-allow self-approval, or clear a branch restriction
+while appearing to do nothing but add somebody. These are the controls that gate
+production, and the UI edits them one at a time, which is the whole reason to prefer it.
 
 That key is the real cost of this shape, and it does not go away by building elsewhere:
 GitHub holds something that can reach the box. Scope it as far down as it will go — its
