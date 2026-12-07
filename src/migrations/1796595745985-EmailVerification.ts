@@ -25,6 +25,10 @@ export class EmailVerification1796595745985 implements MigrationInterface {
          \`id\` bigint NOT NULL AUTO_INCREMENT,
          \`user_id\` bigint NOT NULL,
          \`token_hash\` varchar(64) NOT NULL,
+         -- The address the link was mailed to. Redemption requires the account
+         -- to still have it, so changing an address cannot be confirmed by a
+         -- link that was issued about a different one.
+         \`email\` varchar(100) NOT NULL,
          \`expires_at\` datetime NOT NULL,
          \`used_at\` datetime NULL,
          \`created_at\` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
