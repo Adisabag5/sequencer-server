@@ -43,6 +43,7 @@ NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger`
 | typecheck everything | `pnpm typecheck` (or `npx tsc --noEmit`; `pnpm build` skips `*.spec.ts`) |
 | scaffold | `nest g resource <name>` |
 | promote/demote a user | `pnpm set-role <email> <ADMIN\|USER>` |
+| move dev password hashes into `auth_identities` | `pnpm backfill-identities` — **once, before the first `start:dev`** after the identities change |
 | run pending migrations | `pnpm migration:run` |
 | list migration state | `pnpm migration:show` |
 | undo the last migration | `pnpm migration:revert` |
@@ -84,6 +85,8 @@ src/
     dto/page-meta.dto.ts               the documented `meta`; implements PageMeta
     decorators/api-paginated-response.decorator.ts   documents {items, meta}
   scripts/set-role.ts      promote/demote out of band; app context, no HTTP listener
+  scripts/backfill-password-identities.ts   runs the identities migration's up() against a
+                           dev database, which migrations do not manage
   mail/                    MailService — Resend over fetch; a logged NO-OP without an
                            API key, which is what lets signup send mail in tests
   auth/                    module, controller, service, dto/, entities/, plus:
@@ -314,6 +317,15 @@ Google-only account), and an identity with no hash. Signin must no more distingu
 than it distinguishes a wrong password — otherwise it answers "does this person sign in with
 Google?" to anyone who asks.
 
+The password identity is written with **one upsert**, never read-then-insert:
+`(user_id, provider)` is unique, so two first-time password writes racing would both see no
+row, both insert, and the loser would get a duplicate-key 500 instead of a password change.
+`UserService.update` runs the account row and the credential in **one transaction** for the
+same kind of reason — separately, a failed password write left the address changed and its
+verification cleared on a request that reported failure. The bcrypt hash is computed *before*
+the transaction opens: 10 rounds is ~100ms of deliberate CPU, and spending it with a row
+locked buys nothing.
+
 `UserService` owns the password identity (`setPassword`, and creating it inside `create`'s
 transaction), and `AuthIdentity` is registered with `TypeOrmModule.forFeature` in
 **UserModule** rather than only AuthModule. Reaching for AuthModule instead would be a
@@ -467,6 +479,24 @@ caller's id and throws `ForbiddenException` on someone else's row.
 3. **A beat belongs to exactly one collection** (`collection_id`, nullable while unfiled).
    No join table, no multi-collection membership.
 4. **Pagination** is `{items, meta}`; the frontend is built against it.
+**Development databases need one manual step for this change.** `synchronize: true` rewrites
+the schema to match the entities on every boot, and `users.password_hash` is no longer on the
+entity — so the first `pnpm start:dev` after pulling it would **drop that column, and the
+hashes with it**, before anything copied them. The accounts survive and their passwords do
+not, and the symptom is a correct password being refused with nothing in the log. So:
+`pnpm backfill-identities` once, first. It runs the migration's own `up()` rather than a
+second copy of the SQL, so there is one definition of the move; it is safe to run twice and
+finds nothing to do on a database that was migrated properly. Production needs none of this
+— `migrationsRun: true` applies the same migration at boot and records it.
+
+**That migration is written to be resumable**, which is not optional on MySQL: DDL commits as
+it goes, so a `CREATE TABLE` is not undone by a later failure whatever transaction the runner
+thinks it holds. Interrupted halfway, a retry would otherwise die on `table already exists`
+with the hashes still in a column the entity no longer maps. The table is created only if
+absent, the FK added only if absent, the backfill skips users that already have an identity,
+and whether `users.password_hash` still exists is what tells it how far the last attempt got.
+The expensive half — copying hashes — is never repeated.
+
 5. **Credentials live in `auth_identities`**, with password as one provider among several.
    Not a nullable `password_hash` on `users`: that makes "has no password" and "row not
    written yet" the same state, and there is nowhere to put a provider's subject id.
