@@ -442,17 +442,32 @@ the gate exists to prevent.
 ```bash
 gh secret list --env production
 gh variable list --env production
-gh api repos/Adisabag5/sequencer-server/environments/production --jq '.protection_rules'
+gh api repos/Adisabag5/sequencer-server/environments/production \
+  --jq '[.protection_rules[] | select(.type=="required_reviewers") | .reviewers[].reviewer.login]'
 ```
 
-Five names from the first, one from the second, and a non-empty `protection_rules` in the
-third. An empty array is the gate missing, which the Environment page does not draw
-attention to. To add
-yourself as the reviewer without the UI:
+Five names from the first, one from the second, and your own login from the third.
+
+Ask for the `required_reviewers` rule **by name**, rather than checking that
+`protection_rules` is non-empty. A wait timer is a protection rule too, and so is a branch
+rule, so a non-empty array is just as consistent with a deploy that pauses for a minute
+and then proceeds with nobody having approved anything. `[]` from that query means the
+gate is missing however many rules the environment has.
+
+Adding the reviewer is best done in the UI — Settings → Environments → production →
+**Required reviewers** — because it edits that one control and leaves everything else
+alone. The API can do it, but `PUT /environments/{name}` **replaces the whole
+environment**: every field absent from the body is cleared, so the obvious one-liner
+silently drops an existing wait timer and any environment-level branch restriction. Read
+both back and pass them through:
 
 ```bash
+env=$(gh api repos/Adisabag5/sequencer-server/environments/production)
 gh api --method PUT repos/Adisabag5/sequencer-server/environments/production --input - <<JSON
-{"wait_timer":0,"prevent_self_review":false,"reviewers":[{"type":"User","id":$(gh api user --jq .id)}],"deployment_branch_policy":null}
+{"wait_timer": $(printf '%s' "$env" | jq '[.protection_rules[] | select(.type=="wait_timer") | .wait_timer] | first // 0'),
+ "prevent_self_review": false,
+ "reviewers": [{"type":"User","id":$(gh api user --jq .id)}],
+ "deployment_branch_policy": $(printf '%s' "$env" | jq -c '.deployment_branch_policy')}
 JSON
 ```
 
