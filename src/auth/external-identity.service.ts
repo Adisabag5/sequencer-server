@@ -11,6 +11,7 @@ import { AuthService, AuthSession } from './auth.service';
 import { UserService } from '../user/user.service';
 import { ProfileService } from '../profile/profile.service';
 import { User } from '../user/entities/user.entity';
+import { sameAddress } from './email-address';
 
 /**
  * What a provider tells us about the person who just signed in.
@@ -31,6 +32,10 @@ export interface ExternalProfile {
 export const UNVERIFIED_AT_PROVIDER =
   'That account has no confirmed email address at the provider, so it cannot ' +
   'be used to sign in here.';
+
+export const ACCOUNT_MOVED =
+  'That account changed while this sign-in was in progress, so it was not ' +
+  'linked. Start again.';
 
 export const LOCAL_ACCOUNT_UNVERIFIED =
   'An account already exists for that email address, and its address has not ' +
@@ -92,16 +97,54 @@ export class ExternalIdentityService {
       );
     }
 
-    const user = await this.userService.findByEmail(profile.email);
+    const matched = await this.userService.findByEmail(profile.email);
 
     // Path 2 — the gate.
-    if (user) {
+    if (matched) {
+      return this.authService.startSessionFor(
+        await this.link(profile, matched.id),
+      );
+    }
+
+    // Path 3.
+    return this.authService.startSessionFor(await this.createUser(profile));
+  }
+
+  /**
+   * Path 2, done atomically.
+   *
+   * The gate is a read of the account's address and its verification followed
+   * by a write that trusts both, so it has to hold the row for the length of
+   * the decision. `PATCH /user/:id` can change an address and clear its
+   * verification in its own transaction, and unlocked the interleaving is:
+   * match on the address, admin commits a new one, link anyway — which links a
+   * Google identity to an account that no longer has the address the match was
+   * made on, and whose verification has just been withdrawn.
+   *
+   * So the account is re-read `FOR UPDATE` and both facts are checked again
+   * inside the lock. `findByEmail` above stays: it answers which row to lock,
+   * and nothing is decided from it.
+   */
+  private link(profile: ExternalProfile, userId: string): Promise<User> {
+    return this.dataSource.transaction(async (manager) => {
+      const user = await manager.findOne(User, {
+        where: { id: userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      // Gone, or no longer the account that address belongs to. Either way the
+      // match this sign-in was built on is stale, and the honest answer is to
+      // refuse rather than link to whatever the row says now.
+      if (!user || !sameAddress(user.email, profile.email!)) {
+        throw new ConflictException(ACCOUNT_MOVED);
+      }
+
       if (user.emailVerifiedAt === null) {
         throw new ConflictException(LOCAL_ACCOUNT_UNVERIFIED);
       }
 
-      await this.identityRepo.save(
-        this.identityRepo.create({
+      await manager.save(
+        manager.create(AuthIdentity, {
           userId: user.id,
           provider: profile.provider,
           providerUserId: profile.providerUserId,
@@ -109,11 +152,8 @@ export class ExternalIdentityService {
         }),
       );
 
-      return this.authService.startSessionFor(user);
-    }
-
-    // Path 3.
-    return this.authService.startSessionFor(await this.createUser(profile));
+      return user;
+    });
   }
 
   /**

@@ -10,7 +10,7 @@ import {
 import type { Request, Response } from 'express';
 import { Public } from './decorators/public.decorator';
 import { GoogleAuthGuard } from './guards/google-auth.guard';
-import { sendRefreshCookie } from './cookies';
+import { sendCallbackRefreshCookie } from './cookies';
 import {
   ExternalIdentityService,
   ExternalProfile,
@@ -66,7 +66,10 @@ export class GoogleAuthController {
   ): Promise<void> {
     const session = await this.externalIdentity.signIn(req.user);
 
-    sendRefreshCookie(req, res, this.config, session);
+    // Not sendRefreshCookie: the cookie's Path has to match the base the
+    // client calls, and a callback's own path is set in Google's console. See
+    // OAUTH_REFRESH_PATH_COOKIE in cookies.ts.
+    sendCallbackRefreshCookie(req, res, this.config, session);
 
     // Redirect with the refresh cookie and *no access token in the URL*.
     //

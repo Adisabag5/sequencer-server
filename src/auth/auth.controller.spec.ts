@@ -204,8 +204,10 @@ describe('AuthController', () => {
     expect(result.message).toBe('Email address confirmed.');
   });
 
-  it('hands a resend request straight to the service', async () => {
-    await controller.resendVerification({ email: 'adi@example.com' });
+  it('hands a resend request straight to the service', () => {
+    // Not awaited: the route answers before the mail is dealt with, so that
+    // how long it takes says nothing about the address. See resendTo.
+    controller.resendVerification({ email: 'adi@example.com' });
 
     expect(emailVerification.resendTo).toHaveBeenCalledWith('adi@example.com');
   });

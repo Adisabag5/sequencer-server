@@ -47,6 +47,79 @@ export function refreshCookiePath(req: Request): string {
     : LEGACY_COOKIE_PATH;
 }
 
+/**
+ * Carries the client's API base across an OAuth round trip.
+ *
+ * **Why the callback cannot use `refreshCookiePath` on its own.** For a
+ * password sign-in the request path *is* the client's choice, so reading it
+ * answers the question. An OAuth callback is different: its path comes from
+ * `GOOGLE_CALLBACK_URL`, which is server configuration registered in Google's
+ * console, and it says nothing at all about which base the client calls. With
+ * the callback on `/api/v1/auth/google/callback` the cookie would be scoped to
+ * `/api/v1/auth` — and the deployed Pulse, which refreshes at
+ * `/api/auth/refresh`, would be sent no cookie at all. It would land on its
+ * own page after a successful Google sign-in and read a cookie-less refresh as
+ * a dead session, which is precisely the failure the alias exists to prevent.
+ *
+ * So the base is taken from the request that *started* the sign-in — the
+ * client's own navigation to `/api/auth/google` or `/api/v1/auth/google` — and
+ * carried to the callback in a cookie. That leaves the callback URL and the
+ * client's base free to differ, which they must be: one is pinned in Google's
+ * console and the other changes when Pulse is redeployed.
+ */
+export const OAUTH_REFRESH_PATH_COOKIE = 'oauth_refresh_path';
+
+/** As long as a half-finished sign-in may sit, matching the state cookie. */
+const OAUTH_REFRESH_PATH_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Scoped to the whole API, unlike the refresh cookie.
+ *
+ * The narrow `Path` on the refresh cookie is there because it is a credential.
+ * This one is a choice between two literal strings, so riding along on API
+ * requests for ten minutes costs nothing — and it has to be readable on the
+ * callback, whose path is configuration this code does not know.
+ */
+function oauthRefreshPathCookieOptions(config: ConfigService): CookieOptions {
+  return {
+    httpOnly: true,
+    secure: config.get<string>('NODE_ENV') === NodeEnv.Production,
+    sameSite: 'lax',
+    path: `/${API_PREFIX}`,
+  };
+}
+
+/** Called on the request that starts an OAuth sign-in. */
+export function rememberRefreshCookiePath(
+  req: Request,
+  res: Response,
+  config: ConfigService,
+): void {
+  res.cookie(OAUTH_REFRESH_PATH_COOKIE, refreshCookiePath(req), {
+    ...oauthRefreshPathCookieOptions(config),
+    maxAge: OAUTH_REFRESH_PATH_TTL_MS,
+  });
+}
+
+/**
+ * The refresh cookie's path for an OAuth callback.
+ *
+ * Validated against the closed set rather than trusted: the value arrives from
+ * a cookie, and a `Path` taken from whatever a client chose to send is a
+ * cookie written wherever that client liked. Anything unrecognised — a stale
+ * cookie, a sign-in that outlived the ten minutes, a hand-made request — falls
+ * back to the callback's own path, which is the old behaviour and no worse.
+ */
+export function callbackRefreshCookiePath(req: Request): string {
+  const cookies = req.cookies as Record<string, string> | undefined;
+  const remembered = cookies?.[OAUTH_REFRESH_PATH_COOKIE];
+
+  return (
+    REFRESH_COOKIE_PATHS.find((path) => path === remembered) ??
+    refreshCookiePath(req)
+  );
+}
+
 export function refreshCookieOptions(
   config: ConfigService,
   path: string,
@@ -97,5 +170,33 @@ export function sendRefreshCookie(
       refreshCookiePath(req),
       session.refresh_expires_at,
     ),
+  );
+}
+
+/**
+ * The same, for an OAuth callback, where the path comes from the sign-in that
+ * started rather than from this request — see OAUTH_REFRESH_PATH_COOKIE.
+ *
+ * The breadcrumb is cleared whatever happens next: it has served its purpose
+ * by here, and leaving it set would hand the *next* sign-in a base chosen by
+ * the last one.
+ */
+export function sendCallbackRefreshCookie(
+  req: Request,
+  res: Response,
+  config: ConfigService,
+  session: { refresh_token: string; refresh_expires_at: Date },
+): void {
+  const path = callbackRefreshCookiePath(req);
+
+  res.clearCookie(
+    OAUTH_REFRESH_PATH_COOKIE,
+    oauthRefreshPathCookieOptions(config),
+  );
+
+  res.cookie(
+    REFRESH_COOKIE,
+    session.refresh_token,
+    refreshCookieOptions(config, path, session.refresh_expires_at),
   );
 }

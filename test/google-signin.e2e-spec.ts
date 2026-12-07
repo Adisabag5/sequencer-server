@@ -18,6 +18,7 @@ import request from 'supertest';
 import { App } from 'supertest/types';
 import { GoogleAuthController } from './../src/auth/google-auth.controller';
 import { GoogleAuthGuard } from './../src/auth/guards/google-auth.guard';
+import { OAUTH_REFRESH_PATH_COOKIE } from './../src/auth/cookies';
 import { AuthController } from './../src/auth/auth.controller';
 import { AuthService } from './../src/auth/auth.service';
 import { EmailVerificationService } from './../src/auth/email-verification.service';
@@ -162,6 +163,15 @@ describe('Google sign-in (e2e)', () => {
     const manager = {
       findOneBy: (_entity: unknown, where: Partial<Profile>) =>
         Promise.resolve(profiles.find((p) => match(p, where)) ?? null),
+      // The locked re-read the gate decides from. A fake cannot model
+      // `FOR UPDATE`; what it can model is that the decision comes from the
+      // row and not from the match that found it.
+      findOne: (entity: unknown, { where }: { where: Partial<User> }) =>
+        Promise.resolve(
+          entity === User
+            ? (users.find((u) => match(u, where)) ?? null)
+            : (profiles.find((row) => match(row, where)) ?? null),
+        ),
       create: (entity: unknown, dto: Record<string, unknown>) => {
         if (entity === User) return Object.assign(new User(), dto);
         if (entity === AuthIdentity)
@@ -258,6 +268,62 @@ describe('Google sign-in (e2e)', () => {
     const header = res.headers['set-cookie'];
     return Array.isArray(header) ? header : header ? [header] : [];
   };
+
+  /**
+   * The cookie's Path has to match the API base the *client* calls, and a
+   * callback's own path is whatever is registered in Google's console. With
+   * the documented callback under /api/v1 and the deployed Pulse refreshing at
+   * /api/auth/refresh, a cookie pinned to /api/v1/auth is sent on nothing that
+   * client ever requests: the sign-in works and the very next page load reads
+   * as a dead session. So the base is recorded when the sign-in starts and
+   * carried here — see OAUTH_REFRESH_PATH_COOKIE.
+   *
+   * The guard is stubbed in this suite, so the breadcrumb is set by hand; the
+   * guard's own spec covers writing it.
+   */
+  describe('the refresh cookie s path', () => {
+    const refreshCookieFrom = (res: request.Response): string =>
+      cookiesFrom(res).find((c) => c.startsWith('refresh_token='))!;
+
+    it('follows the base the sign-in started on, not the callback', async () => {
+      const response = await callback()
+        .set('Cookie', `${OAUTH_REFRESH_PATH_COOKIE}=/${API_PREFIX}/auth`)
+        .expect(302);
+
+      expect(refreshCookieFrom(response)).toContain(`Path=/${API_PREFIX}/auth`);
+    });
+
+    it('falls back to the callback s own path with nothing recorded', async () => {
+      const response = await callback().expect(302);
+
+      expect(refreshCookieFrom(response)).toContain(
+        `Path=/${API_VERSIONED_PREFIX}/auth`,
+      );
+    });
+
+    it('ignores a path that is not one the server ever issues', async () => {
+      // It arrives in a cookie, and a Path taken from whatever a client sent
+      // is a refresh cookie written wherever that client liked.
+      const response = await callback()
+        .set('Cookie', `${OAUTH_REFRESH_PATH_COOKIE}=/`)
+        .expect(302);
+
+      expect(refreshCookieFrom(response)).toContain(
+        `Path=/${API_VERSIONED_PREFIX}/auth`,
+      );
+    });
+
+    it('clears the breadcrumb once it has been used', async () => {
+      const response = await callback()
+        .set('Cookie', `${OAUTH_REFRESH_PATH_COOKIE}=/${API_PREFIX}/auth`)
+        .expect(302);
+
+      const cleared = cookiesFrom(response).find((c) =>
+        c.startsWith(`${OAUTH_REFRESH_PATH_COOKIE}=;`),
+      );
+      expect(cleared).toBeDefined();
+    });
+  });
 
   describe('a first-time Google user', () => {
     it('creates the account and redirects to the client', async () => {

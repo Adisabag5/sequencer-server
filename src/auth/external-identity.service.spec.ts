@@ -5,6 +5,7 @@ import { DataSource } from 'typeorm';
 import {
   ExternalIdentityService,
   ExternalProfile,
+  ACCOUNT_MOVED,
   LOCAL_ACCOUNT_UNVERIFIED,
   UNVERIFIED_AT_PROVIDER,
 } from './external-identity.service';
@@ -33,6 +34,8 @@ describe('ExternalIdentityService', () => {
   let users: User[];
   let saved: unknown[];
   let userService: { findByEmail: jest.Mock };
+  /** Every read of a user row made while linking, with its options. */
+  let userReads: { lock?: unknown }[];
   let profileService: { createForUser: jest.Mock };
   let authService: { startSessionFor: jest.Mock };
 
@@ -48,6 +51,7 @@ describe('ExternalIdentityService', () => {
     identities = [];
     users = [];
     saved = [];
+    userReads = [];
     let nextIdentityId = 1;
     let nextUserId = 10;
 
@@ -74,6 +78,22 @@ describe('ExternalIdentityService', () => {
     };
 
     const manager = {
+      /**
+       * Only ever asked for a User, and asked for it with a lock: the gate is a
+       * read followed by a write, so the row has to be held for the length of
+       * the decision. The fake cannot model locking, so a spec below asserts
+       * the lock was requested instead.
+       */
+      findOne: (
+        entity: unknown,
+        options: { where: Record<string, string>; lock?: unknown },
+      ) => {
+        expect(entity).toBe(User);
+        userReads.push(options);
+        return Promise.resolve(
+          users.find((u) => u.id === options.where.id) ?? null,
+        );
+      },
       create: (entity: unknown, dto: Record<string, unknown>) => {
         if (entity === User) return Object.assign(new User(), dto);
         if (entity === AuthIdentity)
@@ -165,9 +185,11 @@ describe('ExternalIdentityService', () => {
 
   describe('the gate', () => {
     it('refuses to link when OUR account has an unconfirmed address', async () => {
-      userService.findByEmail.mockResolvedValue(
-        verifiedUser({ emailVerifiedAt: null }),
-      );
+      // In `users` as well as returned by findByEmail: the gate re-reads the
+      // row under a lock and decides from that, not from the match.
+      const user = verifiedUser({ emailVerifiedAt: null });
+      users.push(user);
+      userService.findByEmail.mockResolvedValue(user);
 
       await expect(service.signIn(googleProfile())).rejects.toBeInstanceOf(
         ConflictException,
@@ -201,6 +223,7 @@ describe('ExternalIdentityService', () => {
 
     it('links when our account HAS confirmed its address', async () => {
       const user = verifiedUser();
+      users.push(user);
       userService.findByEmail.mockResolvedValue(user);
 
       await service.signIn(googleProfile());
@@ -213,6 +236,53 @@ describe('ExternalIdentityService', () => {
         passwordHash: null,
       });
       expect(authService.startSessionFor).toHaveBeenCalledWith(user);
+    });
+
+    /**
+     * The gate is a read of the account's address and its verification
+     * followed by a write that trusts both, so the row has to be held for the
+     * length of the decision. `PATCH /user/:id` changes an address and clears
+     * its verification in its own transaction, and unlocked the interleaving
+     * is: match on the address, admin commits a new one, link anyway.
+     */
+    it('holds the account row while it decides', async () => {
+      const user = verifiedUser();
+      users.push(user);
+      userService.findByEmail.mockResolvedValue(user);
+
+      await service.signIn(googleProfile());
+
+      expect(userReads).toHaveLength(1);
+      expect(userReads[0].lock).toEqual({ mode: 'pessimistic_write' });
+    });
+
+    it('refuses when the address moved out from under the match', async () => {
+      // What findByEmail matched on, and what the row says by the time the
+      // lock is held: an admin edit committed in between. Linking now would
+      // attach a Google identity to an account that no longer has the address
+      // the match was made on — and whose verification has just been
+      // withdrawn along with it.
+      userService.findByEmail.mockResolvedValue(verifiedUser());
+      users.push(verifiedUser({ email: 'someone-else@example.com' }));
+
+      await expect(service.signIn(googleProfile())).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(await messageOf(service.signIn(googleProfile()))).toBe(
+        ACCOUNT_MOVED,
+      );
+      expect(identities).toHaveLength(0);
+      expect(authService.startSessionFor).not.toHaveBeenCalled();
+    });
+
+    it('refuses when the account is gone entirely', async () => {
+      // Deleted mid-flight. There is nothing to link to, and nothing to guess.
+      userService.findByEmail.mockResolvedValue(verifiedUser());
+
+      await expect(service.signIn(googleProfile())).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(identities).toHaveLength(0);
     });
   });
 
