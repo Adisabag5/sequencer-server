@@ -49,7 +49,8 @@ NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger`
 | list migration state | `pnpm migration:show` |
 | undo the last migration | `pnpm migration:revert` |
 | write a new migration | `pnpm typeorm migration:generate src/migrations/<Name>` |
-| run app + MySQL in Docker | `docker compose up -d --build` (see DEPLOY.md) |
+| run app + MySQL in Docker | `docker compose pull && docker compose up -d` (see DEPLOY.md) |
+| roll the deployed image back | set `APP_IMAGE=` in `.env` **on the VPS**, then `docker compose up -d` |
 | build the image alone | `docker build -t sequencer-server .` |
 | back up the DB (on the VPS) | `ops/backup-db.sh` — dump, verify, rotate; from cron |
 
@@ -121,7 +122,11 @@ src/
                            user.entity: NO password_hash — see auth/entities/auth-identity.ts.
 test/                      app.e2e-spec.ts and auth.e2e-spec.ts; neither needs a live DB
 Dockerfile                 two-stage image (build, then dist + prod deps only)
-docker-compose.yml         Traefik (TLS) + app + MySQL 8.4; only Traefik publishes a port
+docker-compose.yml         Traefik (TLS) + app + MySQL 8.4; only Traefik publishes a port.
+                           The app image is PULLED from GHCR, never built here
+.github/workflows/
+  ci.yml                   every PR and push to main: lint:check, typecheck, both suites, build
+  deploy.yml               after CI is green on main: build -> GHCR -> approval -> the VPS pulls
 ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron on the VPS
 ```
 
@@ -679,12 +684,44 @@ database backups. `DEPLOY.md` is the runbook. Deliberately **one app replica** �
 `migrationsRun` at boot and in-memory rate-limit
 counters both assume a single instance.
 
-Not done, and the obvious next steps: automated deploys; Apple sign-in.
+Not done, and the obvious next step: Apple sign-in.
 
 **CI** (`.github/workflows/ci.yml`) runs on every PR and every push to `main`: install,
 `lint:check`, `typecheck`, both suites, `build`. No MySQL, no `.env`. It must stay
 `lint:check`, not `lint` — `--fix` would rewrite violations in the runner and go green on
 unformatted code.
+
+**Deploys are automated** (`.github/workflows/deploy.yml`). A merge to `main` whose CI went
+green builds the image, pushes it to `ghcr.io/adisabag5/sequencer-server` tagged both `prod`
+and the commit SHA, and then waits: the `deploy` job targets the `production` GitHub
+Environment, which has a required reviewer. On approval it SSHes in, resets the checkout to
+that SHA, pins the image **by digest**, `docker compose pull && up -d`, checks that the
+container really is running that digest, and polls `/api/health` — failing the job if the
+server never answers. The box builds nothing.
+
+- It is a **separate workflow on `workflow_run`**, not a job in `ci.yml`, so an approval
+  that takes a day does not hold a CI run open.
+- In a `workflow_run` context **`github.sha` is the default branch's tip**, not the commit
+  that triggered CI. The image tag comes from `github.event.workflow_run.head_sha`; the
+  wrong one mislabels the image the moment two merges land together.
+- The approval gate exists because `migrationsRun: true` makes every deploy an unattended
+  schema change, and `prod` moving is what a rollback has to undo — hence the SHA tag, and
+  `image: ${APP_IMAGE:-…:prod}` in Compose so a whole reference can be pinned.
+- **It deploys the digest, not the `prod` tag.** A tag is a mutable pointer, so `prod` can
+  move between the approval and the pull — two deploys approved out of order is enough —
+  and the box would start an image nobody approved while the run reports the commit it
+  meant to ship. The digest comes from `docker/build-push-action`'s own `digest` output,
+  the deploy refuses to run without one, and after `up -d` it inspects the container's
+  repository digests and fails if ours is not among them.
+- **It refuses to go backwards.** `workflow_run` fires whenever a CI run finishes and runs
+  finish out of order, so a slow run on an older commit can land after a newer one is live
+  — and roll production back, migrations and all. The box keeps the live commit in
+  `.deployed-revision`, and a candidate that is an ancestor of it fails. The comparison is
+  made on the box while holding `flock` on `.deploy.lock`, because anywhere earlier the
+  answer is stale by the time it is used, and the workflow's concurrency group knows
+  nothing about a deploy run by hand.
+- Watchtower was considered and **not** taken: unattended restarts, therefore unattended
+  migrations, with no record of what changed.
 
 ## How work arrives
 
