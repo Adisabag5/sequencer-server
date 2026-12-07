@@ -49,21 +49,29 @@ relative path, no CORS.
 
 ### Where to build the frontend
 
-`pnpm build` on the VPS works but puts Node, pnpm and a few hundred MB of
-`node_modules` on a box that otherwise only needs Docker — and an Angular build can be
-OOM-killed on the smallest plans. Building where you already develop and shipping the
-output is the smaller moving part:
+**In CI, and it deploys itself.** A merge to `visual-sequencer`'s `main` builds the app and
+rsyncs it onto this box — see that repo's own
+[`DEPLOY.md`](https://github.com/Adisabag5/visual-sequencer/blob/main/DEPLOY.md). Nothing
+here needs doing for a frontend release, and nothing restarts.
+
+By hand, when Actions is down:
 
 ```bash
 cd ~/DEV/visual-sequencer
 pnpm install --frozen-lockfile
 pnpm build
-rsync -a --delete dist/pulse/browser/ \
-  root@<vps-ip>:/var/www/pulse/client/
+rsync -a --exclude index.html dist/beat-it/browser/ root@<vps-ip>:/var/www/pulse/client/
+rsync -a --delete            dist/beat-it/browser/ root@<vps-ip>:/var/www/pulse/client/
 ```
 
-`--delete` matters: without it, files from an older build stay behind and the browser can
-load a stale chunk that no longer matches `index.html`.
+Not on the VPS: `pnpm build` there puts Node, pnpm and a few hundred MB of `node_modules`
+on a box that otherwise needs only Docker, and an Angular build can be OOM-killed on the
+smallest plans.
+
+Two passes, not one, and `--delete` only on the second. `index.html` names content-hashed
+chunks, so copying it first serves a page referencing assets that are not up yet; and
+without `--delete` at all, old chunks accumulate forever. The pipeline does the same two
+passes for the same reason.
 
 ### Pointing the domain at it
 
@@ -145,12 +153,18 @@ store it.
 
 ## Each deploy
 
+Both halves are automated now — the frontend from
+[`visual-sequencer`](https://github.com/Adisabag5/visual-sequencer/blob/main/DEPLOY.md)'s
+own workflow, the backend from this repo's (see *Each deploy* under Docker, below). What
+follows is the manual equivalent, which is still the fallback:
+
 ```bash
 # 1. Frontend — built wherever you build, copied to CLIENT_DIST
 cd visual-sequencer
 pnpm install --frozen-lockfile
 pnpm build
-rsync -a --delete dist/pulse/browser/ user@vps:/var/www/pulse/client/
+rsync -a --exclude index.html dist/beat-it/browser/ user@vps:/var/www/pulse/client/
+rsync -a --delete            dist/beat-it/browser/ user@vps:/var/www/pulse/client/
 
 # 2. Backend
 cd sequencer-server
@@ -304,9 +318,20 @@ and override whatever `.env` says. `DB_HOST` is `db`, the service name: inside a
 cannot find its database.
 
 ```bash
-docker compose up -d --build
+docker compose pull                     # the app image comes from GHCR
+docker compose up -d
 docker compose logs -f app              # watch the migrations run
 curl -s https://$DOMAIN/api/health      # {"status":"ok","database":"up"}
+```
+
+The app image is **pulled, never built here** — see *Each deploy* below. If this is the
+very first `pull` on a fresh box and it fails with `denied` or `unauthorized`, the GHCR
+package is still private: either make it public (Package settings → Change visibility,
+which is consistent with the repository being public) or log in on the box with a token
+that has only `read:packages`:
+
+```bash
+echo "$GHCR_READ_TOKEN" | docker login ghcr.io -u adisabag5 --password-stdin
 ```
 
 Nothing but Traefik publishes a port, so there is no `localhost:3000` to curl any more.
@@ -322,15 +347,153 @@ the app reaches it over the Compose network.
 
 ### Each deploy
 
-```bash
-git pull
-docker compose up -d --build
+**Nothing to run.** A merge to `main` deploys itself, once you approve it:
+
+```
+merge to main  →  CI (check)  →  build + push to GHCR  →  [your approval]  →  VPS pulls
+                                                                           →  /api/health polled
 ```
 
-Compose rebuilds the image, starts the new container and stops the old one — a gap of a
-few seconds, which is the honest cost of running one instance. Pending migrations still
-run at boot (`migrationsRun: true` in production), so there is no separate migration step,
-and Traefik picks up the replacement container by itself.
+`.github/workflows/deploy.yml` does it. Three properties of that shape are the point:
+
+- **The image is built once, in CI, and the box pulls it by digest.** A 1 vCPU VPS
+  compiling TypeScript competes with the server it is about to replace. The digest, not the
+  `prod` tag, is what the box is told to run: a tag is a mutable pointer and can move
+  between your approval and the pull — two deploys approved out of order is enough — and
+  the box would then start an image nobody approved while the run reported the commit it
+  meant to ship. After `up -d` the job inspects the running container and fails if its
+  repository digest is not the one it asked for.
+- **It will not roll production backwards.** `workflow_run` fires whenever a CI run
+  finishes, and runs finish out of order, so a slow run on an older commit can land after a
+  newer one is already live. The box records what is deployed in
+  `$DEPLOY_PATH/.deployed-revision`, and a candidate that is an ancestor of that fails the
+  deploy — decided on the box, holding the deploy lock, because anywhere else the answer is
+  already stale by the time it is used. The same lock (`$DEPLOY_PATH/.deploy.lock`, via
+  `flock`) keeps a deploy you run by hand from interleaving with this one.
+- **It waits for you.** The `deploy` job targets the `production` GitHub Environment, which
+  has a required reviewer, so nothing touches the box until you click. That gate is not
+  ceremony: `migrationsRun: true` means every deploy is an unattended schema change.
+- **A green deploy means a server that answers.** The last step polls
+  `https://$DOMAIN/api/health` for two minutes and fails the job if it never returns
+  `"status":"ok"`.
+
+What happens on the box, in the one SSH command the job runs:
+
+```bash
+cd "$DEPLOY_PATH"
+flock .deploy.lock                       # or wait for whoever holds it
+git fetch origin main
+# refuse if $SHA is an ancestor of $(cat .deployed-revision)
+git checkout main && git reset --hard "$SHA"
+echo "APP_IMAGE=$IMAGE@$DIGEST" >> .env  # replacing any previous line
+docker compose pull
+docker compose up -d
+# fail unless the running container's repo digest is $IMAGE@$DIGEST
+echo "$SHA" > .deployed-revision
+docker image prune -f
+```
+
+`APP_IMAGE` is written into `.env` rather than passed to that one command on purpose:
+otherwise the next `docker compose up -d` run by hand on the box falls back to
+`${APP_IMAGE:-…:prod}` and can quietly move the app off the approved image — which is the
+whole thing a pinned rollback has just gone to the trouble of avoiding.
+
+Pulse's client deploys from its own repository on the same principle, and the two never
+wait for each other: `Adisabag5/visual-sequencer`'s workflow rsyncs the built app into the
+bind mount, with no gate and no restart, because there is no schema change in a frontend
+release. Its [`DEPLOY.md`](https://github.com/Adisabag5/visual-sequencer/blob/main/DEPLOY.md)
+is the other half of this runbook.
+
+The `git reset --hard` is there because the compose file, the Traefik labels and the
+migrations all live in the repo: the checkout has to match the image being started, or a
+deploy can run a new image against last week's compose configuration. It leaves untracked
+and ignored files alone, so `.env` survives it.
+
+Compose starts the new container and stops the old one — a gap of a few seconds, which is
+the honest cost of one instance. Pending migrations run at boot, so there is no separate
+migration step, and Traefik picks up the replacement container by itself.
+
+#### What has to exist in GitHub
+
+One Environment named **production** (Settings → Environments), with **Required
+reviewers** ticked and yourself added — without that the deploy is not gated and runs
+straight through. On that environment:
+
+| | Kind | Value |
+|---|---|---|
+| `DEPLOY_HOST` | secret | the VPS, hostname or IP |
+| `DEPLOY_USER` | secret | the deploy user, not root |
+| `DEPLOY_PATH` | secret | where this repo is cloned on the box, e.g. `/opt/pulse/sequencer-server` |
+| `DEPLOY_SSH_KEY` | secret | the **private** half of a keypair whose public half is in that user's `authorized_keys`. Its own key, not yours — this one is revocable without locking you out |
+| `DEPLOY_SSH_KNOWN_HOSTS` | secret | `ssh-keyscan -H <host>` run from a machine you trust, pasted whole |
+| `DEPLOY_DOMAIN` | **variable** | `pulse.example.com`, for the health poll. A variable, not a secret: it is on every certificate the site serves |
+
+Environment secrets rather than repository secrets, so nothing else in this repo can reach
+the box. `DEPLOY_SSH_KNOWN_HOSTS` exists instead of `StrictHostKeyChecking=no`: without a
+pinned host key the runner accepts whatever answers on port 22, which is the one thing an
+SSH deploy ought to be certain about.
+
+That key is the real cost of this shape, and it does not go away by building elsewhere:
+GitHub holds something that can reach the box. Scope it as far down as it will go — its
+own unprivileged user, a key used for nothing else, and `docker` group membership rather
+than passwordless sudo.
+
+#### Rolling back
+
+The previous image is still in the registry under its own SHA tag — that is what the SHA
+tag is for, since `prod` moves with every deploy. On the box, edit the `APP_IMAGE` line in
+`.env` and bring it up:
+
+```bash
+cd "$DEPLOY_PATH"
+# The SHA tag is easier to read; a @sha256:… digest is exact. Either works here.
+sed -i '/^APP_IMAGE=/d' .env
+echo 'APP_IMAGE=ghcr.io/adisabag5/sequencer-server:<previous-sha>' >> .env
+docker compose pull app && docker compose up -d
+curl -s https://$DOMAIN/api/health
+```
+
+In `.env` rather than `APP_IMAGE=… docker compose up -d`, so the pin survives the next
+restart — a one-command override is gone the moment anyone runs plain `up -d`.
+
+Compose substitutes `${APP_IMAGE:-…:prod}`, so this pins that one image and nothing else
+changes. Find the SHA in the deploy run, or the digest in the repo's Packages tab.
+
+Leave `.deployed-revision` alone while you do this. It records the newer commit, which is
+correct — that commit *has* been deployed — and it means the fix you push next, being a
+descendant, deploys normally. If you instead need the pipeline to put an **older** commit
+live deliberately, write that commit into the file (or delete it) before approving, or the
+deploy will refuse to go backwards.
+
+Two things it does **not** undo, and both matter more than the image:
+
+- **Migrations.** They ran at boot and they do not reverse themselves. An older image
+  against a newer schema is usually fine (TypeORM does not check) but is not guaranteed,
+  and a migration that dropped a column has taken the data with it. For a bad migration
+  the honest path is `pnpm migration:revert` against the database, then roll the image
+  back.
+- **The client.** It is a bind mount from the host written by the other repository's
+  deploy, so rolling the server back leaves the frontend where it was.
+
+To make the rollback the new normal rather than a pin, revert the commit on `main` and let
+the pipeline deploy it. Deploying is the only path that moves the `prod` tag.
+
+#### Doing it by hand
+
+Still works, and it is the fallback when GitHub Actions is down or the gate is in the way:
+
+```bash
+# On the VPS
+cd "$DEPLOY_PATH"
+git pull
+docker compose pull && docker compose up -d
+```
+
+That pulls whatever `APP_IMAGE` in `.env` points at — the digest the last deploy pinned,
+or `prod` if there is no such line, and neither is necessarily what `git pull` just
+brought. It also leaves `.deployed-revision` stale, so update it if you want the next
+pipeline deploy to compare against reality. To run a local build instead, add
+`build: .` back to the app service; a 1 GB box may be OOM-killed compiling it.
 
 ### Backing up the database
 
@@ -414,15 +577,24 @@ refuses to boot for want of an `index.html`. So the client is copied up *first*:
 ssh you@vps 'sudo mkdir -p /var/www/pulse/client && sudo chown -R $USER /var/www/pulse/client'
 ```
 
-Then, from the `visual-sequencer` repo on your machine:
+Then let `visual-sequencer`'s deploy workflow fill it — a merge to its `main` is all it
+takes, and its [`DEPLOY.md`](https://github.com/Adisabag5/visual-sequencer/blob/main/DEPLOY.md)
+documents that flow. By hand, from that repo on your machine:
 
 ```bash
-pnpm build --configuration production
-rsync -a --delete dist/pulse/browser/ you@vps:/var/www/pulse/client/
+pnpm build
+rsync -a --exclude index.html dist/beat-it/browser/ you@vps:/var/www/pulse/client/
+rsync -a --delete            dist/beat-it/browser/ you@vps:/var/www/pulse/client/
 ```
 
 `--delete` matters: Angular hashes filenames (`main-J2H5NPNG.js`), so without it every
-deploy leaves the previous build's chunks behind and the directory grows forever.
+deploy leaves the previous build's chunks behind and the directory grows forever. The
+two-pass split matters for the other direction — `index.html` must not go up before the
+chunks it names.
+
+**Order, on a brand-new box:** the client has to be there before the server's first `up`,
+or the server refuses to boot for want of an `index.html`. That is the right failure, but
+it means the first client deploy comes first.
 
 A bind mount rather than baking the client into the server image, because the two
 repositories release on their own schedules — a frontend fix should not need a server
@@ -528,10 +700,10 @@ Docker Desktop, or the host's bridge IP on Linux. `localhost` will not work.
   `docker compose exec db mysql -u root -p -e "UPDATE pulse.users SET role='ADMIN' WHERE email='you@example.com';"`
 - **Building on your laptop and pushing the image.** An Apple Silicon Mac builds `arm64`;
   most VPS plans are `amd64`, and the container then refuses to start ("exec format
-  error"). Build on the VPS, which is what the commands above do, or pass
-  `--platform linux/amd64`.
-- **A 1 GB VPS.** `--build` compiles TypeScript on the server and can be OOM-killed on the
-  smallest plans. Either add swap, or build elsewhere and push the image to a registry.
+  error"). CI's runner is `amd64`, so the deploy pipeline never hits this — only a
+  hand-built push does. Pass `--platform linux/amd64` if you ever do one.
+- **A 1 GB VPS.** Compiling TypeScript on the server can be OOM-killed on the smallest
+  plans. This is why the image is built in CI and only pulled here.
 - **A changed `DB_NAME` or `DB_USER` after first boot.** The MySQL image only creates them
   on an empty volume; on an existing one it ignores those variables and the app fails to
   connect to a database nobody created.
