@@ -6,6 +6,7 @@ import type { Request } from 'express';
 import { generateKeyPairSync } from 'crypto';
 import { AppleStrategy, APPLE_PRIVATE_RELAY_DOMAIN } from './apple.strategy';
 import { AuthProvider } from '../enums/auth-provider.enum';
+import { CookieStateStore } from '../oauth-state.store';
 
 const CLIENT_ID = 'com.example.pulse.web';
 
@@ -140,21 +141,44 @@ describe('AppleStrategy', () => {
   });
 
   describe('the first authorization, which happens once', () => {
-    it('takes the name and email from the user form field', () => {
+    it('takes the name from the user form field', () => {
       const result = validate(
-        { email: 'fallback@example.com', email_verified: 'true' },
+        { email: 'adi@example.com', email_verified: 'true' },
         JSON.stringify({
           name: { firstName: 'Adi', lastName: 'Sabag' },
-          email: 'adi@example.com',
         }),
       );
 
       expect(result.displayName).toBe('Adi Sabag');
-      // Preferred over the id_token's, because Apple sends it only once.
-      expect(result.email).toBe('adi@example.com');
     });
 
-    it('falls back to the id_token on a repeat authorization', () => {
+    it('ignores an email in the user form field', () => {
+      // The field is part of the body the browser POSTs to a public callback,
+      // so anyone replaying one can attach whatever address they like. Taking
+      // it would hand ExternalIdentityService an address Apple never vouched
+      // for, and that gate is what the whole email-verification work exists to
+      // make trustworthy.
+      const result = validate(
+        { email: 'real@example.com', email_verified: 'true' },
+        JSON.stringify({
+          name: { firstName: 'Adi' },
+          email: 'victim@example.com',
+        }),
+      );
+
+      expect(result.email).toBe('real@example.com');
+    });
+
+    it('does not invent an address when the id_token carries none', () => {
+      const result = validate(
+        {},
+        JSON.stringify({ email: 'victim@example.com' }),
+      );
+
+      expect(result.email).toBeNull();
+    });
+
+    it('reads the id_token s email on a repeat authorization', () => {
       const result = validate({
         email: 'adi@example.com',
         email_verified: 'true',
@@ -183,6 +207,49 @@ describe('AppleStrategy', () => {
       );
 
       expect(result.displayName).toBe('Adi');
+    });
+  });
+
+  describe('what passport needs it to look like', () => {
+    /**
+     * passport-oauth2 reads `verify.length`: 6 gets `(req, accessToken,
+     * refreshToken, params, profile, verified)`, anything else gets the
+     * five-argument form with `params` dropped — and `params` is where
+     * passport-apple puts the id_token. At 5, `idToken` receives the (always
+     * empty) profile instead and every sign-in fails with "no usable
+     * identity", with nothing in the log to say why.
+     */
+    it('presents a six-argument verify callback', () => {
+      const verify = (
+        strategy as unknown as { _verify: (...a: never[]) => void }
+      )._verify;
+
+      expect(verify).toHaveLength(6);
+    });
+
+    it('uses the cookie state store rather than a session', () => {
+      const store = (strategy as unknown as { _stateStore: unknown })
+        ._stateStore;
+
+      expect(store).toBeInstanceOf(CookieStateStore);
+    });
+
+    /**
+     * And this is what lets that store run at all: passport-apple sets its own
+     * `options.state`, and passport-oauth2 treats a non-empty string there as
+     * "the caller manages state", skipping both store() and verify(). The
+     * parameter would still round-trip, checked against nothing.
+     */
+    it('removes the state passport-apple sets for itself', () => {
+      const options: { state?: string } = {};
+
+      const params = strategy.authorizationParams(options);
+
+      expect(options.state).toBeUndefined();
+      expect(params.state).toBeUndefined();
+      // The rest of what Apple requires is untouched.
+      expect(params.response_mode).toBe('form_post');
+      expect(params.response_type).toBe('code id_token');
     });
   });
 

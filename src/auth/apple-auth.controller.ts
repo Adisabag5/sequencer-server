@@ -68,7 +68,7 @@ export class AppleAuthController {
   ): Promise<void> {
     const session = await this.externalIdentity.signIn(req.user);
 
-    sendRefreshCookie(res, this.config, session);
+    sendRefreshCookie(req, res, this.config, session);
 
     // Same as Google's: the refresh cookie crosses and nothing else. A token in
     // the URL would land in history, the Referer header and any log between

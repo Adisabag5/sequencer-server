@@ -5,6 +5,8 @@ import {
   ExecutionContext,
   INestApplication,
   ValidationPipe,
+  VersioningType,
+  VERSION_NEUTRAL,
 } from '@nestjs/common';
 import { APP_GUARD, Reflector } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
@@ -32,7 +34,11 @@ import { UserService } from './../src/user/user.service';
 import { User } from './../src/user/entities/user.entity';
 import { ProfileService } from './../src/profile/profile.service';
 import { Profile } from './../src/profile/entities/profile.entity';
-import { API_VERSIONED_PREFIX } from './../src/config/api-prefix';
+import {
+  API_PREFIX,
+  API_VERSION,
+  API_VERSIONED_PREFIX,
+} from './../src/config/api-prefix';
 
 const ACCESS_SECRET = 'access-secret-at-least-32-characters!!!';
 
@@ -61,7 +67,7 @@ describe('Apple sign-in (e2e)', () => {
   let identities: AuthIdentity[];
   let appleProfile: ExternalProfile;
 
-  const CALLBACK = '/auth/apple/callback';
+  const CALLBACK = `/${API_VERSIONED_PREFIX}/auth/apple/callback`;
 
   beforeEach(async () => {
     users = [];
@@ -225,6 +231,15 @@ describe('Apple sign-in (e2e)', () => {
       .compile();
 
     app = moduleFixture.createNestApplication();
+    // Bootstrapped the way main.ts is, prefix and versioning included. Without
+    // them every path here is unversioned, and the refresh cookie this suite
+    // asserts on is scoped from the request path — so the assertion would be
+    // testing the alias while claiming to test /api/v1.
+    app.setGlobalPrefix(API_PREFIX);
+    app.enableVersioning({
+      type: VersioningType.URI,
+      defaultVersion: [API_VERSION, VERSION_NEUTRAL],
+    });
     app.use(cookieParser());
     app.useGlobalPipes(
       new ValidationPipe({
@@ -312,7 +327,7 @@ describe('Apple sign-in (e2e)', () => {
   describe('a private relay address', () => {
     const signupWith = (email: string) =>
       request(app.getHttpServer())
-        .post('/auth/signup')
+        .post(`/${API_VERSIONED_PREFIX}/auth/signup`)
         .send({ email, password: 'password123' })
         .expect(201);
 
@@ -359,7 +374,7 @@ describe('Apple sign-in (e2e)', () => {
   describe('linking to an existing password account', () => {
     const signupWith = (email: string) =>
       request(app.getHttpServer())
-        .post('/auth/signup')
+        .post(`/${API_VERSIONED_PREFIX}/auth/signup`)
         .send({ email, password: 'password123' })
         .expect(201);
 

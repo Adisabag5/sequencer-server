@@ -13,6 +13,8 @@ import { HealthModule } from './health/health.module';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
 import { THROTTLERS } from './config/throttle';
+import { GoogleAuthModule } from './auth/google-auth.module';
+import { AppleAuthModule } from './auth/apple-auth.module';
 
 @Module({
   imports: [
@@ -56,6 +58,12 @@ import { THROTTLERS } from './config/throttle';
     UserModule,
 
     AuthModule,
+
+    // Registers the Google routes only when the credentials exist; see the
+    // module for why that cannot be a runtime check, and why it is registered
+    // here rather than inside AuthModule.
+    GoogleAuthModule.register(),
+    AppleAuthModule.register(),
 
     HealthModule,
   ],

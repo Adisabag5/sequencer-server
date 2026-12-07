@@ -20,6 +20,7 @@
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "set-role": "ts-node src/scripts/set-role.ts",
+    "backfill-identities": "node --env-file=.env -r ts-node/register src/scripts/backfill-password-identities.ts",
     "typeorm": "node --env-file=.env -r ts-node/register ./node_modules/typeorm/cli.js -d src/config/data-source.ts",
     "migration:run": "pnpm typeorm migration:run",
     "migration:revert": "pnpm typeorm migration:revert",

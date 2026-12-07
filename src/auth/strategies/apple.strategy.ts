@@ -1,11 +1,16 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ConfigService } from '@nestjs/config';
-import { Strategy } from 'passport-apple';
+import {
+  Strategy,
+  type AppleAuthorizationParams,
+  type Profile,
+} from 'passport-apple';
 import type { Request } from 'express';
 import { JwtService } from '@nestjs/jwt';
 import { AuthProvider } from '../enums/auth-provider.enum';
 import { ExternalProfile } from '../external-identity.service';
+import { CookieStateStore } from '../oauth-state.store';
 
 /** The claims this app reads out of Apple's id_token. */
 interface AppleIdToken {
@@ -19,11 +24,18 @@ interface AppleIdToken {
 }
 
 /**
- * What Apple POSTs in the `user` field, and only on the FIRST authorization.
+ * What this app is willing to read out of Apple's `user` form field, which
+ * arrives only on the FIRST authorization.
+ *
+ * **The name, and nothing else.** The field is part of the POST body that the
+ * browser submits to the callback, so it is as forgeable as any other form
+ * value: anyone can replay a callback with `user={"email":"someone@else"}`
+ * attached. Identity therefore comes from the id_token, which Apple signed and
+ * which arrives from Apple's token endpoint over TLS; the name is decoration
+ * and a forged one costs nothing.
  */
 interface AppleFirstAuthUser {
   name?: { firstName?: string; lastName?: string };
-  email?: string;
 }
 
 const APPLE_ISSUER = 'https://appleid.apple.com';
@@ -61,7 +73,7 @@ export const APPLE_PRIVATE_RELAY_DOMAIN = '@privaterelay.appleid.com';
  * that misconfiguration gets wrong are checked below.
  */
 @Injectable()
-export class AppleStrategy extends PassportStrategy(Strategy, 'apple') {
+export class AppleStrategy extends PassportStrategy(Strategy, 'apple', 6) {
   private readonly clientId: string;
 
   constructor(
@@ -81,16 +93,47 @@ export class AppleStrategy extends PassportStrategy(Strategy, 'apple') {
       // Needed for the `user` field of the first authorization, which arrives
       // on the request body and nowhere else.
       passReqToCallback: true,
+      // The `state` parameter, bound to this browser — see
+      // CookieStateStore for what it is defending against. Apple needs two
+      // things Google does not, and `authorizationParams` below is the other.
+      store: new CookieStateStore({
+        provider: 'apple',
+        // Apple form-POSTs the callback from its own origin, and a Lax cookie
+        // is not sent on a cross-site POST at all — with 'lax' here every
+        // sign-in would be refused for a missing cookie.
+        sameSite: 'none',
+        // Not conditional on NODE_ENV, unlike the refresh cookie: SameSite=None
+        // without Secure is rejected outright, and Apple will not register an
+        // http redirect URI anyway, so there is no environment where the
+        // insecure form would be the working one.
+        secure: true,
+        path: new URL(config.get<string>('APPLE_CALLBACK_URL')!).pathname,
+      }),
     });
 
     this.clientId = clientId;
   }
 
+  /**
+   * The parameter list is a contract with passport, not a free choice.
+   * passport-oauth2 reads `verify.length` and passes `(req, accessToken,
+   * refreshToken, params, profile, verified)` only when it is 6 — otherwise it
+   * drops `params`, which is the slot passport-apple puts the **id_token** in.
+   * Get it wrong and `idToken` silently receives the (always empty) profile,
+   * so every sign-in fails with "no usable identity". Hence the explicit 6 in
+   * `PassportStrategy` above, `profile` here to make the count right, and a
+   * test that pins the arity.
+   */
   validate(
     req: Request,
     _accessToken: string,
     _refreshToken: string,
     idToken: string,
+    // Declared and unused on purpose: it is the fifth of the six arguments
+    // passport passes, and writing it out is what makes the shape above
+    // readable next to the dispatch it has to match.
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    _profile?: Profile,
   ): ExternalProfile {
     const claims = this.jwt.decode<AppleIdToken | null>(idToken);
 
@@ -118,10 +161,15 @@ export class AppleStrategy extends PassportStrategy(Strategy, 'apple') {
       throw new UnauthorizedException('Apple identity token has expired.');
     }
 
-    // The id_token's email on a repeat authorization, the first-authorization
-    // body's email on the first one. Apple sends the latter only once, so it is
-    // preferred where both exist.
-    const email = this.firstAuthUser(req)?.email ?? claims.email ?? null;
+    // **The id_token, and only the id_token.** Apple also puts an email in the
+    // `user` form field of a first authorization, and taking it from there
+    // would be an account-takeover route: that field is part of the body the
+    // browser POSTs, so anyone replaying a callback can attach
+    // `user={"email":"victim@example.com"}` and have it treated as an address
+    // Apple vouched for — which is exactly what the linking gate in
+    // ExternalIdentityService then trusts. The id_token comes from Apple's
+    // token endpoint over TLS, authenticated with our client secret.
+    const email = claims.email ?? null;
 
     return {
       provider: AuthProvider.APPLE,
@@ -136,6 +184,31 @@ export class AppleStrategy extends PassportStrategy(Strategy, 'apple') {
         (email?.endsWith(APPLE_PRIVATE_RELAY_DOMAIN) ?? false),
       displayName: this.displayName(req),
     };
+  }
+
+  /**
+   * Keeps the state store in play.
+   *
+   * passport-apple's own `authorizationParams` sets `options.state` to five
+   * random bytes, and passport-oauth2 checks `options.state` *before* it
+   * reaches the store: a non-empty string there means "the caller is managing
+   * state itself", so it puts that value in the URL and never calls
+   * `store.store()` — and then, on the callback, never calls `store.verify()`
+   * either. The result is a `state` parameter that round-trips and is checked
+   * against nothing, which is indistinguishable from having none. Removing it
+   * here is what makes the cookie store above actually run.
+   */
+  authorizationParams(options: object): AppleAuthorizationParams {
+    const params = super.authorizationParams(options);
+
+    // Both, deliberately: passport-apple returns the very object it was given,
+    // so these are usually the same delete — but it is the one on `options`
+    // that decides which branch passport-oauth2 takes, and relying on the
+    // aliasing would make this break silently if the library stopped doing it.
+    delete (params as { state?: unknown }).state;
+    delete (options as { state?: unknown }).state;
+
+    return params;
   }
 
   /**

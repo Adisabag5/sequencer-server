@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { DataSource, IsNull, Repository } from 'typeorm';
 import { createHash, randomBytes } from 'crypto';
 import { EmailVerificationToken } from './entities/email-verification-token';
 import { UserService } from '../user/user.service';
@@ -42,6 +42,7 @@ export class EmailVerificationService {
     private readonly userService: UserService,
     private readonly mail: MailService,
     private readonly config: ConfigService,
+    private readonly dataSource: DataSource,
   ) {}
 
   /**
@@ -52,7 +53,7 @@ export class EmailVerificationService {
     if (user.emailVerifiedAt !== null) return;
 
     try {
-      const token = await this.issue(user.id);
+      const token = await this.issue(user);
       await this.mail.send(this.buildMail(user.email, token));
     } catch (error) {
       this.logger.error(
@@ -71,22 +72,52 @@ export class EmailVerificationService {
    * unconfirmed account — the same reasoning that makes signin's 401 generic.
    */
   async verify(token: string): Promise<{ message: string }> {
-    const stored = await this.tokenRepo.findOneBy({
-      tokenHash: this.hash(token),
+    const tokenHash = this.hash(token);
+
+    // One transaction, because consuming the token and confirming the address
+    // are one fact: a failure between them would spend the link and leave the
+    // address unverified, with nothing left to retry with.
+    return this.dataSource.transaction(async (manager) => {
+      const stored = await manager.findOne(EmailVerificationToken, {
+        where: { tokenHash },
+      });
+
+      const usable = stored !== null && stored.expiresAt.getTime() > Date.now();
+
+      if (!usable) throw new BadRequestException(INVALID_TOKEN);
+
+      // A conditional claim, not read-then-write: `used_at IS NULL` is part of
+      // the UPDATE, so of two requests arriving together exactly one updates a
+      // row. Checking `usedAt` in JavaScript first would let both pass.
+      const claimed = await manager.update(
+        EmailVerificationToken,
+        { tokenHash, usedAt: IsNull() },
+        { usedAt: new Date() },
+      );
+
+      if (claimed.affected !== 1) throw new BadRequestException(INVALID_TOKEN);
+
+      const user = await manager.findOne(User, {
+        where: { id: stored.userId },
+      });
+
+      // The address the link was mailed to must still be the account's. If it
+      // changed, this token proves something about an address the account no
+      // longer has, and confirming the new one would confirm an address nobody
+      // proved. Same generic 400: which way a token failed is not the
+      // caller's business.
+      if (!user || !sameAddress(user.email, stored.email)) {
+        throw new BadRequestException(INVALID_TOKEN);
+      }
+
+      await manager.update(
+        User,
+        { id: user.id },
+        { emailVerifiedAt: new Date() },
+      );
+
+      return { message: 'Email address confirmed.' };
     });
-
-    const usable =
-      stored !== null &&
-      stored.usedAt === null &&
-      stored.expiresAt.getTime() > Date.now();
-
-    if (!usable) throw new BadRequestException(INVALID_TOKEN);
-
-    stored.usedAt = new Date();
-    await this.tokenRepo.save(stored);
-    await this.userService.markEmailVerified(stored.userId);
-
-    return { message: 'Email address confirmed.' };
   }
 
   /**
@@ -107,12 +138,14 @@ export class EmailVerificationService {
     };
   }
 
-  private async issue(userId: string): Promise<string> {
+  private async issue(user: User): Promise<string> {
     const token = randomBytes(VERIFICATION_TOKEN_BYTES).toString('base64url');
 
     await this.tokenRepo.save(
       this.tokenRepo.create({
-        userId,
+        userId: user.id,
+        // Bound to the address, not just the account — see the entity.
+        email: user.email,
         tokenHash: this.hash(token),
         expiresAt: new Date(Date.now() + VERIFICATION_TOKEN_TTL_MS),
         usedAt: null,
@@ -158,4 +191,14 @@ export class EmailVerificationService {
   private hash(token: string): string {
     return createHash('sha256').update(token).digest('hex');
   }
+}
+
+/**
+ * Addresses compare case-insensitively on the domain and, in practice, on the
+ * local part too: every provider worth naming treats them that way, and the
+ * alternative here is refusing a link because a confirmation arrived for
+ * `Adi@Example.com`.
+ */
+function sameAddress(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
 }

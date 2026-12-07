@@ -4,6 +4,8 @@ import { ConfigService } from '@nestjs/config';
 import { Strategy, Profile } from 'passport-google-oauth20';
 import { AuthProvider } from '../enums/auth-provider.enum';
 import { ExternalProfile } from '../external-identity.service';
+import { CookieStateStore } from '../oauth-state.store';
+import { NodeEnv } from '../../config/env.validation';
 
 /**
  * The OAuth dance with Google, and nothing else.
@@ -21,14 +23,32 @@ import { ExternalProfile } from '../external-identity.service';
 @Injectable()
 export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
   constructor(config: ConfigService) {
+    const callbackURL = config.get<string>('GOOGLE_CALLBACK_URL')!;
+
     super({
       clientID: config.get<string>('GOOGLE_CLIENT_ID')!,
       clientSecret: config.get<string>('GOOGLE_CLIENT_SECRET')!,
-      callbackURL: config.get<string>('GOOGLE_CALLBACK_URL')!,
+      callbackURL,
       // Nothing beyond identity. Asking for more would mean a consent screen
       // listing permissions this app has no use for, and a refresh token we
       // would then be responsible for storing.
       scope: ['email', 'profile'],
+      // The `state` parameter, bound to this browser. Without it the callback
+      // accepts any code anyone presents, so a crafted callback URL signs a
+      // victim into the ATTACKER's account — and whatever they save there is
+      // the attacker's to read. passport's own store needs express-session,
+      // which this app deliberately does not have; the cookie is the same
+      // guarantee without a session store.
+      store: new CookieStateStore({
+        provider: 'google',
+        // Google redirects back with a top-level GET, which Lax allows.
+        sameSite: 'lax',
+        // Scoped to the callback and nothing else. Taken from the configured
+        // URL rather than rebuilt, so it cannot drift from the path Google
+        // actually returns to.
+        path: new URL(callbackURL).pathname,
+        secure: config.get<string>('NODE_ENV') === NodeEnv.Production,
+      }),
     });
   }
 

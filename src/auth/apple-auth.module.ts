@@ -3,6 +3,8 @@ import { JwtModule } from '@nestjs/jwt';
 import { AppleAuthController } from './apple-auth.controller';
 import { AppleStrategy } from './strategies/apple.strategy';
 import { AppleAuthGuard } from './guards/apple-auth.guard';
+import { AuthModule } from './auth.module';
+import { loadDotEnvOnce } from '../config/load-dotenv';
 
 /**
  * Registers the Apple routes, or doesn't — the same bargain GoogleAuthModule
@@ -17,10 +19,18 @@ import { AppleAuthGuard } from './guards/apple-auth.guard';
  * JwtModule.register({}) with no secret is deliberate: the strategy only ever
  * *decodes* Apple's id_token, and decoding needs no key. Giving it one would
  * suggest this module verifies something it does not.
+ *
+ * **Registered from AppModule, and imports AuthModule**, for the reason spelled
+ * out in GoogleAuthModule: the controller takes ExternalIdentityService, and a
+ * provider is visible only to a module that imports the one exporting it.
  */
 @Module({})
 export class AppleAuthModule {
   static register(): DynamicModule {
+    // The credentials normally live in .env, and @nestjs/config has not run at
+    // this point in the boot; see config/load-dotenv.ts.
+    loadDotEnvOnce();
+
     const configured = Boolean(
       process.env.APPLE_CLIENT_ID &&
       process.env.APPLE_TEAM_ID &&
@@ -36,7 +46,8 @@ export class AppleAuthModule {
 
     return {
       module: AppleAuthModule,
-      imports: [JwtModule.register({})],
+      // AuthModule exports ExternalIdentityService, which the controller takes.
+      imports: [AuthModule, JwtModule.register({})],
       controllers: [AppleAuthController],
       providers: [AppleStrategy, AppleAuthGuard],
     };

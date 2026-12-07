@@ -105,5 +105,57 @@ describe('MailService', () => {
 
       await expect(service.send(mail())).resolves.toBe(false);
     });
+
+    describe('the deadline', () => {
+      it('sends an abort signal with every request', async () => {
+        // fetch has no default timeout, and signup awaits this call AFTER
+        // committing the account: without a deadline, a provider that accepts
+        // the connection and then says nothing leaves the person waiting on a
+        // response for an account that already exists.
+        fetchSpy.mockResolvedValue(new Response('{}', { status: 200 }));
+        const service = await build(env);
+
+        await service.send(mail());
+
+        const [, init] = fetchSpy.mock.calls[0];
+        expect(init!.signal).toBeInstanceOf(AbortSignal);
+      });
+
+      it('gives up rather than hanging, and says it was the deadline', async () => {
+        // The error fetch itself raises when an AbortSignal.timeout fires.
+        const timeout = new Error('The operation was aborted due to timeout');
+        timeout.name = 'TimeoutError';
+        fetchSpy.mockRejectedValue(timeout);
+
+        const service = await build(env);
+        const error = jest
+          .spyOn(service['logger'], 'error')
+          .mockImplementation(() => {});
+
+        await expect(service.send(mail())).resolves.toBe(false);
+
+        // Reported as a deadline, not as "could not reach Resend": the two
+        // lead to different places, and this one is not lost work — the
+        // account exists and resend-verification can mail another link.
+        expect(error.mock.calls[0][0]).toContain('did not answer within');
+        expect(error.mock.calls[0]).toHaveLength(1);
+      });
+
+      it('does not log the body when it times out', async () => {
+        const timeout = new Error('aborted');
+        timeout.name = 'TimeoutError';
+        fetchSpy.mockRejectedValue(timeout);
+
+        const service = await build(env);
+        const error = jest
+          .spyOn(service['logger'], 'error')
+          .mockImplementation(() => {});
+
+        await service.send(mail());
+
+        // Same rule as everywhere else here: the body holds a live token.
+        expect(JSON.stringify(error.mock.calls)).not.toContain('token');
+      });
+    });
   });
 });

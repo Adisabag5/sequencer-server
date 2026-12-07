@@ -3,6 +3,8 @@ import {
   ClassSerializerInterceptor,
   INestApplication,
   ValidationPipe,
+  VersioningType,
+  VERSION_NEUTRAL,
 } from '@nestjs/common';
 import { APP_GUARD, Reflector } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
@@ -24,9 +26,20 @@ import { Role } from './../src/auth/enums/roles.enum';
 import { DataSource } from 'typeorm';
 import { ProfileService } from './../src/profile/profile.service';
 import { Profile } from './../src/profile/entities/profile.entity';
-import { API_VERSIONED_PREFIX } from './../src/config/api-prefix';
+import {
+  API_PREFIX,
+  API_VERSION,
+  API_VERSIONED_PREFIX,
+} from './../src/config/api-prefix';
 import { EmailVerificationService } from './../src/auth/email-verification.service';
 import { AuthIdentity } from './../src/auth/entities/auth-identity';
+
+/** The versioned auth prefix every request below goes through. */
+const AUTH = `/${API_VERSIONED_PREFIX}/auth`;
+/** The versioned API root, for the non-auth routes this suite also touches. */
+const API = `/${API_VERSIONED_PREFIX}`;
+/** The unversioned alias the deployed client still calls. */
+const LEGACY_AUTH = `/${API_PREFIX}/auth`;
 
 const ACCESS_SECRET = 'access-secret-at-least-32-characters!!!';
 const REFRESH_SECRET = 'refresh-secret-at-least-32-characters!!';
@@ -219,6 +232,14 @@ describe('Auth + refresh (e2e)', () => {
     }).compile();
 
     app = moduleFixture.createNestApplication();
+    // Like main.ts: the prefix, then versioning. This suite used to run
+    // without either, which meant the cookie's Path was never exercised
+    // against a real request path — the one thing it is decided from.
+    app.setGlobalPrefix(API_PREFIX);
+    app.enableVersioning({
+      type: VersioningType.URI,
+      defaultVersion: [API_VERSION, VERSION_NEUTRAL],
+    });
     app.use(cookieParser());
     app.useGlobalPipes(
       new ValidationPipe({
@@ -247,9 +268,9 @@ describe('Auth + refresh (e2e)', () => {
       .split(';')[0];
 
   const signup = () =>
-    request(app.getHttpServer()).post('/auth/signup').send(credentials);
+    request(app.getHttpServer()).post(`${AUTH}/signup`).send(credentials);
   const signin = () =>
-    request(app.getHttpServer()).post('/auth/signin').send(credentials);
+    request(app.getHttpServer()).post(`${AUTH}/signin`).send(credentials);
 
   describe('signup / signin', () => {
     it('returns an access token in the body and the refresh token as an httpOnly cookie', async () => {
@@ -286,7 +307,7 @@ describe('Auth + refresh (e2e)', () => {
 
     it('refuses a client-supplied role', () => {
       return request(app.getHttpServer())
-        .post('/auth/signup')
+        .post(`${AUTH}/signup`)
         .send({ ...credentials, role: Role.ADMIN })
         .expect(400);
     });
@@ -295,15 +316,100 @@ describe('Auth + refresh (e2e)', () => {
       await signup().expect(201);
 
       const wrongPassword = await request(app.getHttpServer())
-        .post('/auth/signin')
+        .post(`${AUTH}/signin`)
         .send({ ...credentials, password: 'nope-wrong' })
         .expect(401);
       const unknownEmail = await request(app.getHttpServer())
-        .post('/auth/signin')
+        .post(`${AUTH}/signin`)
         .send({ email: 'ghost@example.com', password: credentials.password })
         .expect(401);
 
       expect(wrongPassword.body).toEqual(unknownEmail.body);
+    });
+  });
+
+  /**
+   * Versioning left every route answering on its unversioned alias too, so a
+   * Pulse tab open across the deploy keeps working. A cookie's Path, though, is
+   * matched by prefix against the request path and knows nothing about
+   * aliases: pinned to /api/v1/auth it is sent on NOTHING a client calling
+   * /api/auth/* requests, and that client's refresh then looks like a dead
+   * session rather than a misplaced cookie.
+   */
+  describe('a client still on the unversioned alias', () => {
+    /** The Path attribute of a whole Set-Cookie header. */
+    const pathOf = (setCookie: string): string =>
+      setCookie
+        .split(';')
+        .map((part) => part.trim())
+        .find((part) => part.startsWith('Path='))!
+        .slice('Path='.length);
+
+    const refreshSetCookie = (res: request.Response): string =>
+      cookiesFrom(res).find((c) => c.startsWith('refresh_token='))!;
+
+    const signupLegacy = () =>
+      request(app.getHttpServer())
+        .post(`${LEGACY_AUTH}/signup`)
+        .send(credentials);
+
+    it('gets a cookie scoped to the path it actually calls', async () => {
+      const response = await signupLegacy().expect(201);
+
+      expect(pathOf(refreshSetCookie(response))).toBe(LEGACY_AUTH);
+    });
+
+    it('can refresh with it, and the rotation stays on that path', async () => {
+      const first = await signupLegacy().expect(201);
+
+      const refreshed = await request(app.getHttpServer())
+        .post(`${LEGACY_AUTH}/refresh`)
+        .set('Cookie', refreshCookie(first))
+        .expect(200);
+
+      expect(
+        typeof (refreshed.body as { access_token: string }).access_token,
+      ).toBe('string');
+      // The rotated cookie has to land where the old one was, or the NEXT
+      // refresh is the one that arrives empty.
+      expect(pathOf(refreshSetCookie(refreshed))).toBe(LEGACY_AUTH);
+    });
+
+    it('can sign out, and the cookie is cleared at both paths', async () => {
+      const first = await signupLegacy().expect(201);
+
+      const response = await request(app.getHttpServer())
+        .post(`${LEGACY_AUTH}/signout`)
+        .set('Cookie', refreshCookie(first))
+        .expect(200);
+
+      const cleared = cookiesFrom(response).filter((c) =>
+        c.startsWith('refresh_token=;'),
+      );
+      // Both, because a session may have been started on either path: leaving
+      // one behind leaves a cookie naming a revoked token, and every refresh
+      // 401s until it expires on its own.
+      expect(cleared.map(pathOf).sort()).toEqual([LEGACY_AUTH, AUTH].sort());
+    });
+
+    it('keeps the two paths as separate sessions, each revocable alone', async () => {
+      const onLegacy = await signupLegacy().expect(201);
+      const onVersioned = await request(app.getHttpServer())
+        .post(`${AUTH}/signin`)
+        .send(credentials)
+        .expect(200);
+
+      await request(app.getHttpServer())
+        .post(`${LEGACY_AUTH}/signout`)
+        .set('Cookie', refreshCookie(onLegacy))
+        .expect(200);
+
+      // Signing out of one does not touch the other — the same promise
+      // signout makes everywhere else.
+      await request(app.getHttpServer())
+        .post(`${AUTH}/refresh`)
+        .set('Cookie', refreshCookie(onVersioned))
+        .expect(200);
     });
   });
 
@@ -312,7 +418,7 @@ describe('Auth + refresh (e2e)', () => {
       const first = await signup().expect(201);
 
       const refreshed = await request(app.getHttpServer())
-        .post('/auth/refresh')
+        .post(`${AUTH}/refresh`)
         .set('Cookie', refreshCookie(first))
         .expect(200);
 
@@ -322,7 +428,7 @@ describe('Auth + refresh (e2e)', () => {
     });
 
     it('401s with no cookie at all', () => {
-      return request(app.getHttpServer()).post('/auth/refresh').expect(401);
+      return request(app.getHttpServer()).post(`${AUTH}/refresh`).expect(401);
     });
 
     it('401s for a token signed with the ACCESS secret', async () => {
@@ -330,7 +436,7 @@ describe('Auth + refresh (e2e)', () => {
       const { access_token } = response.body as { access_token: string };
 
       await request(app.getHttpServer())
-        .post('/auth/refresh')
+        .post(`${AUTH}/refresh`)
         .set('Cookie', `refresh_token=${access_token}`)
         .expect(401);
     });
@@ -340,18 +446,18 @@ describe('Auth + refresh (e2e)', () => {
       const stale = refreshCookie(first);
 
       const rotated = await request(app.getHttpServer())
-        .post('/auth/refresh')
+        .post(`${AUTH}/refresh`)
         .set('Cookie', stale)
         .expect(200);
       const current = refreshCookie(rotated);
 
       await request(app.getHttpServer())
-        .post('/auth/refresh')
+        .post(`${AUTH}/refresh`)
         .set('Cookie', stale)
         .expect(401);
 
       await request(app.getHttpServer())
-        .post('/auth/refresh')
+        .post(`${AUTH}/refresh`)
         .set('Cookie', current)
         .expect(401);
     });
@@ -363,12 +469,12 @@ describe('Auth + refresh (e2e)', () => {
       const cookie = refreshCookie(session);
 
       await request(app.getHttpServer())
-        .post('/auth/signout')
+        .post(`${AUTH}/signout`)
         .set('Cookie', cookie)
         .expect(200);
 
       await request(app.getHttpServer())
-        .post('/auth/refresh')
+        .post(`${AUTH}/refresh`)
         .set('Cookie', cookie)
         .expect(401);
     });
@@ -378,12 +484,12 @@ describe('Auth + refresh (e2e)', () => {
       const laptop = await signin().expect(200);
 
       await request(app.getHttpServer())
-        .post('/auth/signout')
+        .post(`${AUTH}/signout`)
         .set('Cookie', refreshCookie(phone))
         .expect(200);
 
       await request(app.getHttpServer())
-        .post('/auth/refresh')
+        .post(`${AUTH}/refresh`)
         .set('Cookie', refreshCookie(laptop))
         .expect(200);
     });
@@ -393,17 +499,17 @@ describe('Auth + refresh (e2e)', () => {
       const laptop = await signin().expect(200);
 
       await request(app.getHttpServer())
-        .post('/auth/signout')
+        .post(`${AUTH}/signout`)
         .set('Cookie', refreshCookie(phone))
         .expect(200);
 
       await request(app.getHttpServer())
-        .post('/auth/refresh')
+        .post(`${AUTH}/refresh`)
         .set('Cookie', refreshCookie(phone))
         .expect(401);
 
       await request(app.getHttpServer())
-        .post('/auth/refresh')
+        .post(`${AUTH}/refresh`)
         .set('Cookie', refreshCookie(laptop))
         .expect(200);
     });
@@ -412,7 +518,7 @@ describe('Auth + refresh (e2e)', () => {
       const session = await signup().expect(201);
 
       const response = await request(app.getHttpServer())
-        .post('/auth/signout')
+        .post(`${AUTH}/signout`)
         .set('Cookie', refreshCookie(session))
         .expect(200);
 
@@ -423,7 +529,7 @@ describe('Auth + refresh (e2e)', () => {
     });
 
     it('401s without a cookie', () => {
-      return request(app.getHttpServer()).post('/auth/signout').expect(401);
+      return request(app.getHttpServer()).post(`${AUTH}/signout`).expect(401);
     });
   });
 
@@ -434,7 +540,7 @@ describe('Auth + refresh (e2e)', () => {
     };
 
     it('blocks without a token, refuses a non-admin, allows an admin', async () => {
-      await request(app.getHttpServer()).get('/user').expect(401);
+      await request(app.getHttpServer()).get(`${API}/user`).expect(401);
 
       const response = await signup().expect(201);
       const { access_token } = response.body as { access_token: string };
@@ -442,7 +548,7 @@ describe('Auth + refresh (e2e)', () => {
       // 403, not 200: /user is administrative CRUD, and listing it would hand
       // any signed-in person every account's email address.
       await request(app.getHttpServer())
-        .get('/user')
+        .get(`${API}/user`)
         .set('Authorization', `Bearer ${access_token}`)
         .expect(403);
 
@@ -451,7 +557,7 @@ describe('Auth + refresh (e2e)', () => {
       const adminToken = (admin.body as { access_token: string }).access_token;
 
       await request(app.getHttpServer())
-        .get('/user')
+        .get(`${API}/user`)
         .set('Authorization', `Bearer ${adminToken}`)
         .expect(200);
     });
@@ -464,13 +570,13 @@ describe('Auth + refresh (e2e)', () => {
       const victimId = (victim.body as { user: { id: string } }).user.id;
 
       const attacker = await request(app.getHttpServer())
-        .post('/auth/signup')
+        .post(`${AUTH}/signup`)
         .send({ email: 'attacker@example.com', password: 'password123' })
         .expect(201);
       const token = (attacker.body as { access_token: string }).access_token;
 
       await request(app.getHttpServer())
-        .patch(`/user/${victimId}`)
+        .patch(`${API}/user/${victimId}`)
         .set('Authorization', `Bearer ${token}`)
         .send({ password: 'owned-by-the-attacker' })
         .expect(403);
@@ -482,13 +588,13 @@ describe('Auth + refresh (e2e)', () => {
 
       // refresh re-reads the user, so the new token carries the new role
       const refreshed = await request(app.getHttpServer())
-        .post('/auth/refresh')
+        .post(`${AUTH}/refresh`)
         .set('Cookie', refreshCookie(first))
         .expect(200);
       const { access_token } = refreshed.body as { access_token: string };
 
       await request(app.getHttpServer())
-        .get('/user')
+        .get(`${API}/user`)
         .set('Authorization', `Bearer ${access_token}`)
         .expect(200);
     });

@@ -44,6 +44,7 @@ NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger`
 | typecheck everything | `pnpm typecheck` (or `npx tsc --noEmit`; `pnpm build` skips `*.spec.ts`) |
 | scaffold | `nest g resource <name>` |
 | promote/demote a user | `pnpm set-role <email> <ADMIN\|USER>` |
+| move dev password hashes into `auth_identities` | `pnpm backfill-identities` — **once, before the first `start:dev`** after the identities change |
 | run pending migrations | `pnpm migration:run` |
 | list migration state | `pnpm migration:show` |
 | undo the last migration | `pnpm migration:revert` |
@@ -76,6 +77,7 @@ src/
     throttle.ts            the default budget and the strict auth one
     payload.ts             the beat data cap and the JSON body limit, which must agree
     verification.ts        the verification token's size and 24h lifetime
+    load-dotenv.ts         reads .env for the decisions made BEFORE ConfigModule exists
     cors.ts                loopback only when NODE_ENV is development or test
     swagger.ts             DOCS_PATH + the Bearer/cookie schemes; dev and test only
   common/
@@ -85,6 +87,8 @@ src/
     dto/page-meta.dto.ts               the documented `meta`; implements PageMeta
     decorators/api-paginated-response.decorator.ts   documents {items, meta}
   scripts/set-role.ts      promote/demote out of band; app context, no HTTP listener
+  scripts/backfill-password-identities.ts   runs the identities migration's up() against a
+                           dev database, which migrations do not manage
   mail/                    MailService — Resend over fetch; a logged NO-OP without an
                            API key, which is what lets signup send mail in tests
   auth/                    module, controller, service, dto/, entities/, plus:
@@ -95,14 +99,16 @@ src/
     entities/auth-identity.ts   one row per provider; the password hash lives HERE
     enums/auth-provider.enum.ts   AuthProvider.PASSWORD | GOOGLE (APPLE comes later)
     external-identity.service.ts   links/creates from a provider profile — the GATE
-    google-auth.module.ts   DYNAMIC: registers the routes only if the creds exist
+    oauth-state.store.ts    the OAuth `state`, in a cookie — no session store
+    google-auth.module.ts   DYNAMIC: registers the routes only if the creds exist;
+                            registered from AppModule, and imports AuthModule
     google-auth.controller.ts   GET /auth/google + /callback; redirects, no token in URL
     strategies/google.strategy.ts   'google' — the OAuth dance, nothing else
     guards/google-auth.guard.ts     named, so a test can override it
-    apple-auth.module.ts    DYNAMIC too; needs all four APPLE_* keys
+    apple-auth.module.ts    DYNAMIC too; needs all four APPLE_* keys; from AppModule
     apple-auth.controller.ts    GET /auth/apple + **POST** /callback (form_post)
     strategies/apple.strategy.ts    'apple' — decodes the id_token, checks iss/aud/exp
-    guards/apple-auth.guard.ts      named, for the same reason Google's is
+    guards/apple-auth.guard.ts      named; also drops a malformed `user` form field
     strategies/jwt.strategy.ts          'jwt' — Bearer header, access secret
     strategies/jwt-refresh.strategy.ts  'jwt-refresh' — reads the cookie, refresh secret
     guards/jwt-auth.guard.ts            the global guard; lets @Public() through
@@ -171,11 +177,22 @@ OpenAPI document lists only those paths (`dropAliasPaths` in `config/swagger.ts`
 documenting all 20 endpoints twice is worse than not documenting them.
 
 `API_VERSION` lives next to `API_PREFIX` for the same reason the prefix is there at all:
-the cookie's `Path` is now `/api/v1/auth`, so the version is half of that path. One
-consequence worth remembering rather than rediscovering — **moving the cookie's `Path`
-signs out every live session once**, because a cookie at the old path is sent on nothing
-the app calls. The alternative, scoping it to `/api`, would ship the refresh token on every
-API request, which is exactly what the narrow `Path` exists to prevent.
+the version is half of the refresh cookie's `Path`.
+
+**The cookie's `Path` follows the request, and this is load-bearing** (`auth/cookies.ts`).
+A cookie's `Path` is matched by prefix against the request path and knows nothing about the
+unversioned alias, so one pinned to `/api/v1/auth` is sent on *nothing* a client calling
+`/api/auth/*` ever requests. That client is the deployed Pulse, and the alias exists
+precisely so it keeps working — a fixed path would have left it refreshing with no cookie,
+which reads as a dead session rather than a misplaced one. So a sign-in through
+`/api/v1/auth/signin` is scoped to `/api/v1/auth` and one through the alias to `/api/auth`,
+each reaching exactly the routes that client calls. Sign-out clears **both**, because a
+session may have been started on either and a leftover cookie names a revoked token.
+
+The alternative, one cookie scoped to `/api`, would ship the refresh token on every API
+request — exactly what the narrow `Path` exists to prevent. Nothing is decided from
+`req.path` here: by the time a controller runs, Nest has stripped the prefix and the
+version, so both aliases look alike and only `originalUrl` can tell them apart.
 
 `GET /api/health` is reached unversioned on purpose: monitoring points at a fixed URL, and
 a checker that followed the version would break on the day v2 lands. `GET /api/docs` is not
@@ -318,6 +335,15 @@ Google-only account), and an identity with no hash. Signin must no more distingu
 than it distinguishes a wrong password — otherwise it answers "does this person sign in with
 Google?" to anyone who asks.
 
+The password identity is written with **one upsert**, never read-then-insert:
+`(user_id, provider)` is unique, so two first-time password writes racing would both see no
+row, both insert, and the loser would get a duplicate-key 500 instead of a password change.
+`UserService.update` runs the account row and the credential in **one transaction** for the
+same kind of reason — separately, a failed password write left the address changed and its
+verification cleared on a request that reported failure. The bcrypt hash is computed *before*
+the transaction opens: 10 rounds is ~100ms of deliberate CPU, and spending it with a row
+locked buys nothing.
+
 `UserService` owns the password identity (`setPassword`, and creating it inside `create`'s
 transaction), and `AuthIdentity` is registered with `TypeOrmModule.forFeature` in
 **UserModule** rather than only AuthModule. Reaching for AuthModule instead would be a
@@ -354,12 +380,34 @@ unchanged, which is what that shape was for. Three paths:
   param or a fragment puts a live credential in browser history, the `Referer` header and
   anything logging in between. Only the httpOnly cookie crosses; the client then calls
   `POST /auth/refresh`, which it already does on every page load.
+- **The `state` parameter is checked, and kept in a cookie** (`auth/oauth-state.store.ts`).
+  Without it the callback accepts any authorization code anyone presents, so a crafted
+  callback URL completes the *attacker's* sign-in in a victim's browser and everything the
+  victim then saves is the attacker's to read. passport's own store keeps state in
+  `req.session`, and this app has no session middleware by design — so the store is
+  replaced with one that uses an httpOnly cookie scoped to the callback path, single-use,
+  compared in constant time. **Its method arities are load-bearing**: `passport-oauth2`
+  dispatches on `store.length` and `verify.length` to decide what to pass, so a spec pins
+  them at 3 and 4.
 - **`GoogleAuthModule` is a dynamic module**, registering the controller and strategy only
   when `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are both set. It has to be a
   registration decision, not a runtime check: `passport-google-oauth20` throws on an empty
   `clientID`, so a strategy built without credentials fails the whole boot. Unconfigured,
-  the routes 404 — the honest answer — and it reads `process.env` directly because module
-  registration happens before there is a ConfigService to ask.
+  the routes 404 — the honest answer.
+- **It is registered from `AppModule`, and imports `AuthModule`** — not registered inside
+  `AuthModule`. The controller needs `ExternalIdentityService`, and a provider is visible
+  only to a module that *imports* the one exporting it; being imported *by* that module
+  gives it nothing. Inside `AuthModule` it could not import back without a cycle, so a
+  configured boot died with "Nest can't resolve dependencies of the GoogleAuthController"
+  while every unconfigured machine — every dev box, both suites, CI — stayed green. A spec
+  now compiles the *configured* module, mocking only the database connection and passport's
+  options so that a missing provider is an error rather than a mock.
+- **`register()` loads `.env` itself** (`config/load-dotenv.ts`). A `static register()` runs
+  while the module graph is being built, before `ConfigModule` is instantiated, so
+  `process.env` holds only what the shell exported: credentials put in `.env` the normal way
+  were invisible and the routes silently did not exist. An already-set variable always wins,
+  matching `@nestjs/config`, so the registration decision and `validateEnv` cannot be made
+  from different values.
 - `GoogleAuthGuard` is a named class rather than `AuthGuard('google')` inline, because that
   call returns a new class each time and leaves nothing for `overrideGuard()` to target.
 
@@ -376,10 +424,32 @@ about Apple differ from Google, and each one is a trap.
   ES256 with the `.p8` key and valid at most six months; `passport-apple` mints one per
   token exchange from `APPLE_PRIVATE_KEY`. A pasted secret would expire silently, so the
   key is the config and the secret is derived.
-- **The name and the real email arrive exactly once**, in a `user` form field on the first
-  authorization. A later sign-in sends neither, so anything wanted from them is taken on
-  that first callback — and a malformed `user` field is caught and ignored rather than
-  failing the sign-in, because a display name is decoration.
+- **The `user` form field gives the name, and nothing identity rests on.** Apple sends it
+  exactly once, on the first authorization, with a name and an email in it — but it arrives
+  in the body the *browser* POSTs to a public callback, so it is as forgeable as any form
+  value. Reading the email from there would let anyone replay a callback with
+  `user={"email":"victim@example.com"}` attached and have it treated as an address Apple
+  vouched for, which is precisely what `ExternalIdentityService`'s linking gate trusts. So
+  the email and `email_verified` come from the id_token only, and the field is read for the
+  display name. A malformed one is ignored rather than failing the sign-in.
+  `AppleAuthGuard` drops it before passport sees it, because `passport-apple`'s
+  `authenticate` runs a bare `JSON.parse(req.body.user)` — unguarded, `user=%7B` is a 500
+  and a logged stack for a request that is merely malformed.
+- **The `state` parameter needs *two* changes to work** (`auth/oauth-state.store.ts`). The
+  cookie is `SameSite=None; Secure` rather than Google's `Lax`, because a Lax cookie is not
+  sent on a cross-site POST at all and Apple's callback is one — with `Lax` every sign-in
+  fails for a missing cookie. And `authorizationParams` is overridden to **delete** the
+  `state` passport-apple sets for itself: passport-oauth2 reads `options.state` before it
+  reaches the store, and a non-empty string there means "the caller manages state", so it
+  skips both `store()` and `verify()`. The parameter would round-trip and be checked
+  against nothing, which is the same as having none.
+- **The verify callback must take six arguments.** passport-oauth2 reads `verify.length`:
+  6 gets `(req, accessToken, refreshToken, params, profile, verified)`, anything else gets
+  the five-argument form with `params` dropped — and `params` is the slot passport-apple
+  puts the **id_token** in. At 5, `idToken` silently receives the (always empty) profile
+  and every sign-in fails with "no usable identity". Hence
+  `PassportStrategy(Strategy, 'apple', 6)`, the unused `profile` parameter on `validate`,
+  and a test that pins the arity.
 - **`email_verified` and `is_private_email` are the *strings* `"true"`/`"false"`**, not
   Google's JSON booleans. `isTrue()` accepts either spelling of yes and nothing else, so an
   absent or unexpected claim still fails closed.
@@ -407,7 +477,9 @@ them works; the wrong one answers `invalid_client` at the token exchange.
 
 Like `GoogleAuthModule`, `AppleAuthModule` is dynamic and registers nothing unless all four
 of `APPLE_CLIENT_ID`/`TEAM_ID`/`KEY_ID`/`PRIVATE_KEY` are set — `passport-apple` cannot be
-constructed without a key, so it has to be decided before anything is instantiated. It
+constructed without a key, so it has to be decided before anything is instantiated. It is
+registered from `AppModule` and imports `AuthModule` for `ExternalIdentityService`, and it
+calls `loadDotEnvOnce()` first, both for the reasons set out under Google sign-in. It also
 imports `JwtModule.register({})` with no secret on purpose: decoding needs none, and giving
 it one would imply this module verifies something it does not.
 
@@ -419,6 +491,17 @@ the explicit call. Blocking is safer and worse to use, and it is not what the ve
 is *for*: the point is to have a provable address before a Google or Apple identity is
 linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
 
+- **The token is bound to the address it was mailed to**, not just to the user row. Without
+  that, a link outstanding while the address changes — an admin edit through
+  `PATCH /user/:id` — would confirm the **new** address, which nobody proved. That is the
+  same bypass `UserService.update` clears `email_verified_at` to close, approached from the
+  other side, so redemption requires the account to still have `email_verification_tokens.email`
+  (compared case-insensitively). A mismatch is the same generic 400 as everything else.
+- **Redeeming and confirming are one transaction, and the claim is conditional.**
+  `used_at IS NULL` is part of the `UPDATE`, so of two clicks arriving together exactly one
+  updates a row — checking `usedAt` in JavaScript first would let both through. And a
+  failure between burning the token and setting `email_verified_at` rolls both back, rather
+  than spending the link and leaving the address unconfirmed with nothing to retry with.
 - **The token is a row, not a JWT** (`email_verification_tokens`), the same shape as
   `refresh_tokens` and for the same reason: a link sitting in a mailbox is a bearer
   credential. Only a sha256 hash is stored, `used_at` makes it single-use, and it expires
@@ -439,6 +522,12 @@ linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
   it runs, and a 500 would tell someone they have no account when they do.
 - Sent through `fetch`, not the `resend` SDK. One HTTP POST does not need a dependency, and
   this way the whole protocol is readable in `mail.service.ts`.
+- **Every send carries a 5s deadline** (`AbortSignal.timeout`). `fetch` has no default
+  timeout, and signup awaits this call *after* committing the account: a provider that
+  accepts the connection and then says nothing would leave someone waiting on a response
+  for an account that already exists, and they would assume signup failed and try again. A
+  missed deadline is logged as itself — not as "could not reach Resend" — and costs
+  nothing but a resend.
 
 Login rules that look wrong but aren't: `findByEmail` returns `null` instead of throwing
 404, and both "unknown email" and "wrong password" return the **same** generic 401.
@@ -506,7 +595,9 @@ because MySQL would truncate them to `''` rather than fail — and an Apple acco
 through a private relay address has no password to fall back on.
 
 `email_verification_tokens`: `id` · `user_id` FK→users (CASCADE) · `token_hash` varchar(64)
-unique · `expires_at` · `used_at` (null) · `created_at`. One row per link ever mailed.
+unique · `email` varchar(100) · `expires_at` · `used_at` (null) · `created_at`. One row per
+link ever mailed. `email` is the address the link was sent to, and redemption requires the
+account to still have it — a token proves something about an address, not about a row.
 
 `profiles`: `id` · `user_id` unique FK→users (CASCADE) · `username` unique varchar(30),
 lowercase/digits/underscore · `display_name` · `bio` (280, null) · `avatar_url` (null) ·
@@ -546,6 +637,24 @@ caller's id and throws `ForbiddenException` on someone else's row.
 3. **A beat belongs to exactly one collection** (`collection_id`, nullable while unfiled).
    No join table, no multi-collection membership.
 4. **Pagination** is `{items, meta}`; the frontend is built against it.
+**Development databases need one manual step for this change.** `synchronize: true` rewrites
+the schema to match the entities on every boot, and `users.password_hash` is no longer on the
+entity — so the first `pnpm start:dev` after pulling it would **drop that column, and the
+hashes with it**, before anything copied them. The accounts survive and their passwords do
+not, and the symptom is a correct password being refused with nothing in the log. So:
+`pnpm backfill-identities` once, first. It runs the migration's own `up()` rather than a
+second copy of the SQL, so there is one definition of the move; it is safe to run twice and
+finds nothing to do on a database that was migrated properly. Production needs none of this
+— `migrationsRun: true` applies the same migration at boot and records it.
+
+**That migration is written to be resumable**, which is not optional on MySQL: DDL commits as
+it goes, so a `CREATE TABLE` is not undone by a later failure whatever transaction the runner
+thinks it holds. Interrupted halfway, a retry would otherwise die on `table already exists`
+with the hashes still in a column the entity no longer maps. The table is created only if
+absent, the FK added only if absent, the backfill skips users that already have an identity,
+and whether `users.password_hash` still exists is what tells it how far the last attempt got.
+The expensive half — copying hashes — is never repeated.
+
 5. **Credentials live in `auth_identities`**, with password as one provider among several.
    Not a nullable `password_hash` on `users`: that makes "has no password" and "row not
    written yet" the same state, and there is nowhere to put a provider's subject id.
@@ -652,7 +761,7 @@ Profiles, collections and beats are in with ownership checks throughout. Every r
 versioned under `/api/v1`, and signup confirms the address by mail. Credentials live in
 `auth_identities`, one row per provider, with Google and Apple sign-in on top of it —
 both unregistered, and their routes a 404, unless their keys are set.
-**Current totals: `pnpm test` 186 unit, `pnpm test:e2e` 64 e2e.** Neither suite needs a live
+**Current totals: `pnpm test` 231 unit, `pnpm test:e2e` 69 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with

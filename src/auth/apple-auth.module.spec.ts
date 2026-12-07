@@ -1,7 +1,14 @@
 import { DynamicModule, Logger } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
+import { getDataSourceToken } from '@nestjs/typeorm';
+import { AuthModuleOptions } from '@nestjs/passport';
+import { generateKeyPairSync } from 'crypto';
 import { AppleAuthModule } from './apple-auth.module';
 import { AppleAuthController } from './apple-auth.controller';
 import { AppleStrategy } from './strategies/apple.strategy';
+import * as dotenv from '../config/load-dotenv';
+import { resetDotEnvForTests } from '../config/load-dotenv';
 
 /**
  * Pins what lets this project run with no Apple account at all: the routes are
@@ -26,6 +33,7 @@ describe('AppleAuthModule.register', () => {
 
   afterEach(() => {
     process.env = { ...ORIGINAL };
+    resetDotEnvForTests();
     jest.restoreAllMocks();
   });
 
@@ -60,8 +68,76 @@ describe('AppleAuthModule.register', () => {
     expect(module.providers).toContain(AppleStrategy);
   });
 
-  it('imports a JwtModule, since the strategy decodes the id_token', () => {
-    expect(register(FULL).imports).toHaveLength(1);
+  it('imports AuthModule and a JwtModule', () => {
+    // AuthModule for ExternalIdentityService, which the controller takes; the
+    // JwtModule because the strategy decodes the id_token.
+    expect(register(FULL).imports).toHaveLength(2);
+  });
+
+  it('loads .env before it looks, since @nestjs/config has not run yet', () => {
+    const load = jest.spyOn(dotenv, 'loadDotEnvOnce');
+
+    register();
+
+    expect(load).toHaveBeenCalled();
+  });
+
+  /**
+   * The test the Google module was missing: unconfigured, nothing is injected
+   * and every dependency goes unchecked, so a real boot can fail on a graph the
+   * whole suite called green.
+   */
+  it('compiles when it is configured, controller and all', async () => {
+    const { privateKey } = generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+    });
+
+    const module = register({
+      ...FULL,
+      APPLE_PRIVATE_KEY: privateKey,
+      APPLE_CALLBACK_URL:
+        'https://pulse.example.com/api/v1/auth/apple/callback',
+    });
+    // The JWT strategies are real here, and passport-jwt refuses to construct
+    // without a key. Nothing is signed or verified in this test.
+    process.env.JWT_SECRET = 'x'.repeat(32);
+    process.env.JWT_REFRESH_SECRET = 'y'.repeat(32);
+
+    const moduleRef = await Test.createTestingModule({
+      imports: [
+        ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true }),
+        module,
+      ],
+    })
+      // Deliberately narrow — only the database connection and passport's own
+      // options object. A mocker that answered for everything would stand in
+      // for ExternalIdentityService and pass whether or not the module imports
+      // what it needs, which is the whole thing being tested.
+      .useMocker((token) => {
+        if (token === getDataSourceToken()) {
+          return {
+            entityMetadatas: [],
+            options: { type: 'mysql' },
+            getRepository: () => ({}),
+          };
+        }
+
+        if (token === AuthModuleOptions) return {};
+
+        return undefined;
+      })
+      .compile();
+
+    expect(
+      moduleRef.get(AppleAuthController, { strict: false }),
+    ).toBeInstanceOf(AppleAuthController);
+    expect(moduleRef.get(AppleStrategy, { strict: false })).toBeInstanceOf(
+      AppleStrategy,
+    );
+
+    await moduleRef.close();
   });
 
   it('says so in the log when it skips, so a 404 is not a mystery', () => {

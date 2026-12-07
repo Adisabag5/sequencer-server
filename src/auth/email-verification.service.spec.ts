@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
 import { createHash } from 'crypto';
 import {
   EmailVerificationService,
@@ -23,11 +24,9 @@ const tokenFromMail = (mail: Mail): string =>
 describe('EmailVerificationService', () => {
   let service: EmailVerificationService;
   let rows: EmailVerificationToken[];
+  let users: User[];
   let sent: Mail[];
-  let userService: {
-    findByEmail: jest.Mock;
-    markEmailVerified: jest.Mock;
-  };
+  let userService: { findByEmail: jest.Mock };
 
   const unverified = (over: Partial<User> = {}) =>
     Object.assign(new User(), {
@@ -39,11 +38,9 @@ describe('EmailVerificationService', () => {
 
   beforeEach(async () => {
     rows = [];
+    users = [];
     sent = [];
-    userService = {
-      findByEmail: jest.fn().mockResolvedValue(null),
-      markEmailVerified: jest.fn().mockResolvedValue(undefined),
-    };
+    userService = { findByEmail: jest.fn().mockResolvedValue(null) };
 
     let nextId = 1;
     const tokenRepo = {
@@ -62,9 +59,55 @@ describe('EmailVerificationService', () => {
         ),
     };
 
+    /**
+     * The transaction manager redemption runs through.
+     *
+     * `update` honours the conditional claim: a criteria carrying `usedAt`
+     * means `used_at IS NULL` in the real SQL, so a row already burned is not
+     * matched and `affected` comes back 0. That is the whole mechanism being
+     * tested, so the fake has to model it rather than ignore it.
+     */
+    const manager = {
+      findOne: (
+        entity: unknown,
+        { where }: { where: Record<string, string> },
+      ) => {
+        if (entity === EmailVerificationToken) {
+          return Promise.resolve(
+            rows.find((r) => r.tokenHash === where.tokenHash) ?? null,
+          );
+        }
+        return Promise.resolve(users.find((u) => u.id === where.id) ?? null);
+      },
+      update: (
+        entity: unknown,
+        criteria: Record<string, unknown>,
+        patch: Record<string, unknown>,
+      ) => {
+        const matched =
+          entity === EmailVerificationToken
+            ? rows.filter(
+                (r) =>
+                  r.tokenHash === criteria.tokenHash &&
+                  !('usedAt' in criteria && r.usedAt !== null),
+              )
+            : users.filter((u) => u.id === criteria.id);
+
+        for (const row of matched) Object.assign(row, patch);
+
+        return Promise.resolve({ affected: matched.length });
+      },
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         EmailVerificationService,
+        {
+          provide: DataSource,
+          useValue: {
+            transaction: (cb: (m: unknown) => unknown) => cb(manager),
+          },
+        },
         {
           provide: getRepositoryToken(EmailVerificationToken),
           useValue: tokenRepo,
@@ -135,8 +178,13 @@ describe('EmailVerificationService', () => {
   });
 
   describe('verify', () => {
-    const issueFor = async () => {
-      await service.sendTo(unverified());
+    /** Issues a link for a stored account, the way signup does. */
+    const issueFor = async (over: Partial<User> = {}) => {
+      const user = unverified(over);
+      users.push(user);
+      sent.length = 0;
+      await service.sendTo(user);
+
       return tokenFromMail(sent[0]);
     };
 
@@ -146,16 +194,38 @@ describe('EmailVerificationService', () => {
       const result = await service.verify(token);
 
       expect(result.message).toBe('Email address confirmed.');
-      expect(userService.markEmailVerified).toHaveBeenCalledWith('1');
+      expect(users[0].emailVerifiedAt).toBeInstanceOf(Date);
       expect(rows[0].usedAt).toBeInstanceOf(Date);
+    });
+
+    it('records the address the link was mailed to', async () => {
+      await issueFor();
+
+      expect(rows[0].email).toBe('adi@example.com');
     });
 
     it('refuses the same token a second time', async () => {
       const token = await issueFor();
       await service.verify(token);
+      users[0].emailVerifiedAt = null;
 
       await expect(service.verify(token)).rejects.toThrow(BadRequestException);
-      expect(userService.markEmailVerified).toHaveBeenCalledTimes(1);
+      // Nothing was re-confirmed off the burned token.
+      expect(users[0].emailVerifiedAt).toBeNull();
+    });
+
+    it('lets exactly one of two simultaneous clicks through', async () => {
+      // Two requests can both read an unused row; the claim is what decides
+      // between them, and it is in the UPDATE rather than in JavaScript.
+      const token = await issueFor();
+
+      const outcomes = await Promise.allSettled([
+        service.verify(token),
+        service.verify(token),
+      ]);
+
+      expect(outcomes.filter((o) => o.status === 'fulfilled')).toHaveLength(1);
+      expect(outcomes.filter((o) => o.status === 'rejected')).toHaveLength(1);
     });
 
     it('refuses an expired token', async () => {
@@ -163,7 +233,47 @@ describe('EmailVerificationService', () => {
       rows[0].expiresAt = new Date(Date.now() - 1_000);
 
       await expect(service.verify(token)).rejects.toThrow(BadRequestException);
-      expect(userService.markEmailVerified).not.toHaveBeenCalled();
+      expect(users[0].emailVerifiedAt).toBeNull();
+      // And it is not burned either: nothing was claimed.
+      expect(rows[0].usedAt).toBeNull();
+    });
+
+    describe('when the address has changed since the link was mailed', () => {
+      it('refuses to confirm the new address', async () => {
+        const token = await issueFor();
+
+        // An admin edit through PATCH /user/:id, or any other change of
+        // address. The outstanding link proves something about the OLD one.
+        users[0].email = 'someone-else@example.com';
+
+        await expect(service.verify(token)).rejects.toThrow(
+          BadRequestException,
+        );
+        // The whole point: a link issued for one address cannot confirm
+        // another, or registering with someone else's address and changing it
+        // afterwards would leave an account reading as verified for an
+        // address nobody proved.
+        expect(users[0].emailVerifiedAt).toBeNull();
+      });
+
+      it('says the same thing it says about every other bad token', async () => {
+        const token = await issueFor();
+        users[0].email = 'someone-else@example.com';
+
+        const message = await service
+          .verify(token)
+          .catch((e: Error) => e.message);
+
+        expect(message).toBe(INVALID_TOKEN);
+      });
+
+      it('still accepts a difference of letter case', async () => {
+        const token = await issueFor();
+        users[0].email = 'Adi@Example.com';
+
+        await expect(service.verify(token)).resolves.toBeDefined();
+        expect(users[0].emailVerifiedAt).toBeInstanceOf(Date);
+      });
     });
 
     it('refuses a token it never issued', async () => {
@@ -177,9 +287,7 @@ describe('EmailVerificationService', () => {
       await service.verify(used);
 
       const expiredToken = await (async () => {
-        sent.length = 0;
-        await service.sendTo(unverified({ id: '2' }));
-        const t = tokenFromMail(sent[0]);
+        const t = await issueFor({ id: '2', email: 'two@example.com' });
         rows[1].expiresAt = new Date(Date.now() - 1_000);
         return t;
       })();

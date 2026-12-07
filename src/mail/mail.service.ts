@@ -12,6 +12,21 @@ export interface Mail {
 const RESEND_ENDPOINT = 'https://api.resend.com/emails';
 
 /**
+ * How long one send may take before it is abandoned.
+ *
+ * `fetch` has no default timeout, so without this a provider that accepts the
+ * connection and then says nothing holds the request open indefinitely — and
+ * signup awaits this call *after* committing the account. The person then
+ * waits on a response for an account that already exists, which is the worst
+ * version of this failure: they will assume signup failed and try again.
+ *
+ * Five seconds is far longer than a healthy Resend call and far shorter than
+ * anyone's patience. Mail that misses the deadline is not lost work: the
+ * account is created and `resend-verification` exists for exactly this.
+ */
+const MAIL_TIMEOUT_MS = 5_000;
+
+/**
  * Sends transactional mail through Resend.
  *
  * **A no-op when `RESEND_API_KEY` is unset**, which is every dev machine and
@@ -55,6 +70,10 @@ export class MailService {
     try {
       const response = await fetch(RESEND_ENDPOINT, {
         method: 'POST',
+        // AbortSignal.timeout rather than a hand-rolled race: it aborts the
+        // request itself instead of leaving a socket open behind a promise
+        // nobody is waiting on any more.
+        signal: AbortSignal.timeout(MAIL_TIMEOUT_MS),
         headers: {
           Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
@@ -82,6 +101,19 @@ export class MailService {
 
       return true;
     } catch (error) {
+      // A timeout is reported as itself. "Could not reach Resend" and "Resend
+      // took longer than 5s" lead to different places, and a stack trace for
+      // a deadline is noise — so it gets a line of its own.
+      if (error instanceof Error && error.name === 'TimeoutError') {
+        this.logger.error(
+          `Resend did not answer within ${MAIL_TIMEOUT_MS}ms for ` +
+            `"${mail.subject}" to ${mail.to} — the account exists and the ` +
+            `link can be resent.`,
+        );
+
+        return false;
+      }
+
       this.logger.error(
         `Could not reach Resend for "${mail.subject}"`,
         error instanceof Error ? error.stack : String(error),
