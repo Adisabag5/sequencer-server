@@ -5,7 +5,6 @@ import { ProfileModule } from './profile/profile.module';
 import { CollectionModule } from './collection/collection.module';
 import { BeatModule } from './beat/beat.module';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
 import { UserModule } from './user/user.module';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { NodeEnv, validateEnv } from './config/env.validation';
@@ -15,7 +14,7 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
 import { THROTTLERS } from './config/throttle';
 import { GoogleAuthModule } from './auth/google-auth.module';
-import { assertPasswordHashesMoved } from './config/legacy-password-column';
+import { createDataSource } from './config/data-source-factory';
 
 @Module({
   imports: [
@@ -55,23 +54,10 @@ import { assertPasswordHashesMoved } from './config/legacy-password-column';
         };
       },
 
-      // Nest's default factory is `new DataSource(options).initialize()`, and
-      // `initialize()` is where `synchronize` rewrites the schema. That leaves
-      // nowhere to stand between connecting and the rewrite — which is exactly
-      // where the check below has to run, because the rewrite is what would
-      // drop `users.password_hash` on a dev database that is one migration
-      // behind. So the connect happens with `synchronize` off, the database is
-      // inspected, and only then is the rewrite asked for explicitly.
-      dataSourceFactory: async (options) => {
-        const dataSource = new DataSource({ ...options!, synchronize: false });
-
-        await dataSource.initialize();
-        await assertPasswordHashesMoved(dataSource);
-
-        if (options!.synchronize) await dataSource.synchronize();
-
-        return dataSource;
-      },
+      // Not Nest's default factory: the schema rewrite has to be held off
+      // until the database has been inspected, and a failure must not leave a
+      // pool open behind it. See config/data-source-factory.ts.
+      dataSourceFactory: (options) => createDataSource(options!),
     }),
 
     UserModule,

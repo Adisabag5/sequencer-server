@@ -400,4 +400,54 @@ describe('EmailVerificationService', () => {
       expect(sent).toHaveLength(0);
     });
   });
+
+  /**
+   * The drain runs in `beforeApplicationShutdown`, not
+   * `onApplicationShutdown`, because TypeORM destroys the connection pool in
+   * the latter and nothing orders two providers inside one phase. An accepted
+   * delivery still has a token row to write, so draining alongside the
+   * teardown is a race it can lose mid-write.
+   */
+  describe('shutdown', () => {
+    it('waits for work already accepted', async () => {
+      userService.findByEmail.mockResolvedValue(unverified());
+
+      service.resendTo('adi@example.com');
+      await service.beforeApplicationShutdown();
+
+      // The link is fully sent by the time the hook resolves — which is the
+      // whole reason in-flight deliveries are tracked rather than dropped.
+      expect(rows).toHaveLength(1);
+      expect(sent).toHaveLength(1);
+    });
+
+    it('drains in the phase that still has a database', () => {
+      // A compile-time assertion as much as a runtime one: the hook Nest calls
+      // is the one named here, and the earlier phase is the only one with the
+      // pool guaranteed open.
+      expect(typeof service.beforeApplicationShutdown).toBe('function');
+      expect(
+        (service as unknown as Record<string, unknown>).onApplicationShutdown,
+      ).toBeUndefined();
+    });
+
+    it('stops accepting new work once the drain has started', async () => {
+      userService.findByEmail.mockResolvedValue(unverified());
+      await service.beforeApplicationShutdown();
+
+      // This phase runs while the HTTP server is still listening, so a request
+      // can arrive mid-drain. Queuing it would leave work nothing is waiting
+      // for, to be cut off when the pool closes.
+      const answer = service.resendTo('adi@example.com');
+      await service.settled();
+
+      expect(rows).toHaveLength(0);
+      expect(sent).toHaveLength(0);
+      // The caller is told the same thing either way: the route is specified
+      // to answer without waiting, so its answer carries no state.
+      expect(answer.message).toBe(
+        service.resendTo('someone@example.com').message,
+      );
+    });
+  });
 });

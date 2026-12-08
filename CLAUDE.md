@@ -81,6 +81,8 @@ src/
     load-dotenv.ts         reads .env for the decisions made BEFORE ConfigModule exists
     legacy-password-column.ts   refuses to boot while users.password_hash still exists,
                            because synchronize would drop it and every hash in it
+    data-source-factory.ts      connects with synchronize off, runs that check, and only
+                           then rewrites the schema; destroys the pool on any failure
     cors.ts                loopback only when NODE_ENV is development or test
     swagger.ts             DOCS_PATH + the Bearer/cookie schemes; dev and test only
   common/
@@ -346,6 +348,15 @@ verification cleared on a request that reported failure. The bcrypt hash is comp
 the transaction opens: 10 rounds is ~100ms of deliberate CPU, and spending it with a row
 locked buys nothing.
 
+**Every read it decides from is inside that transaction, under `FOR UPDATE`, and the new
+address and the cleared `email_verified_at` go out as one explicit `UPDATE` naming both
+columns.** Not `save()` on an entity read earlier: a diffed save writes only the columns it
+saw change, so an `email_verified_at` that was null when the row was read is simply absent
+from the statement — and a redemption committing in between then survives onto the new
+address, leaving the account verified for an address nobody proved. Which is the bypass the
+clear exists to close, reached from a third side (verification's own lock closes the other
+two).
+
 `UserService` owns the password identity (`setPassword`, and creating it inside `create`'s
 transaction), and `AuthIdentity` is registered with `TypeOrmModule.forFeature` in
 **UserModule** rather than only AuthModule. Reaching for AuthModule instead would be a
@@ -471,7 +482,14 @@ linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
   have an unconfirmed account here?" in its timing instead of its text. So the request is
   queued unconditionally and eligibility is decided off the request path. The strict rate
   limit is what keeps that queue bounded, which is why it needs no worker and no backing
-  store; `onApplicationShutdown` drains it, so a SIGTERM does not lose a link mid-send.
+  store; **`beforeApplicationShutdown` drains it**, so a SIGTERM does not lose a link
+  mid-send. That phase, not `onApplicationShutdown`: TypeORM destroys the connection pool
+  in the latter too, and nothing orders two providers inside one phase, so draining there
+  races the teardown and an accepted delivery can lose its connection while writing its
+  token row. The earlier phase still has the pool open — and still has the HTTP server
+  listening, which is why a flag goes up first and work arriving mid-drain is dropped
+  rather than queued for nothing to wait for. The response is unchanged either way, so the
+  route stays as timing-blind as it was.
   `EmailVerificationService.settled()` exists for the tests, which have to wait for work the
   request is specified not to wait for — a timeout there would be a flaky test dressed up as
   a passing one.
@@ -608,12 +626,20 @@ finds nothing to do on a database that was migrated properly. Production needs n
 **And the step is enforced, not asked for** (`config/legacy-password-column.ts`). A
 documented manual step is not a safeguard when forgetting it destroys data silently, so the
 boot refuses while `users.password_hash` is still there, naming the command. Making that
-possible is why `TypeOrmModule.forRootAsync` has a `dataSourceFactory` in `app.module.ts`:
-Nest's default one is `new DataSource(options).initialize()`, and `initialize()` is *where*
-`synchronize` rewrites the schema, so there is nowhere to stand between connecting and the
-rewrite. The factory connects with `synchronize` off, checks, and only then asks for the
-rewrite. Production passes it with the column already dropped, because `migrationsRun`
-applies the migration inside that same `initialize()`.
+possible is why `TypeOrmModule.forRootAsync` has a `dataSourceFactory`
+(`config/data-source-factory.ts`): Nest's default one is
+`new DataSource(options).initialize()`, and `initialize()` is *where* `synchronize` rewrites
+the schema, so there is nowhere to stand between connecting and the rewrite. The factory
+connects with `synchronize` off, checks, and only then asks for the rewrite. Production
+passes it with the column already dropped, because `migrationsRun` applies the migration
+inside that same `initialize()`.
+
+**Anything that fails after `initialize()` destroys the pool before the error leaves the
+factory.** `TypeOrmModule` *retries* a failing `dataSourceFactory` — ten attempts by
+default — so a throw that walked out holding an open pool would leak one per attempt, each
+with its own connections, against a database the app has already refused to serve. The
+destroy's own failure is swallowed: the refusal names the command that fixes the database,
+and replacing it with "could not close the pool" would hide the only message worth reading.
 
 **Both migrations are written to be resumable**, which is not optional on MySQL: DDL commits
 as it goes, so a `CREATE TABLE` is not undone by a later failure whatever transaction the
@@ -725,7 +751,7 @@ Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, re
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
 Profiles, collections and beats are in with ownership checks throughout. Every route is
 versioned under `/api/v1`, and signup confirms the address by mail.
-**Current totals: `pnpm test` 209 unit, `pnpm test:e2e` 60 e2e.** Neither suite needs a live
+**Current totals: `pnpm test` 223 unit, `pnpm test:e2e` 60 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with

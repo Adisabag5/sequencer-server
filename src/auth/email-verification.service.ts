@@ -1,8 +1,8 @@
 import {
   BadRequestException,
+  BeforeApplicationShutdown,
   Injectable,
   Logger,
-  OnApplicationShutdown,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -39,7 +39,7 @@ export const INVALID_TOKEN =
  * explicit call — it only makes the proof available to whatever needs it.
  */
 @Injectable()
-export class EmailVerificationService implements OnApplicationShutdown {
+export class EmailVerificationService implements BeforeApplicationShutdown {
   private readonly logger = new Logger(EmailVerificationService.name);
 
   /**
@@ -50,6 +50,9 @@ export class EmailVerificationService implements OnApplicationShutdown {
    * work a request is specified not to wait for.
    */
   private readonly inFlight = new Set<Promise<void>>();
+
+  /** Set once shutdown starts, after which nothing new is accepted. */
+  private draining = false;
 
   constructor(
     @InjectRepository(EmailVerificationToken)
@@ -177,7 +180,25 @@ export class EmailVerificationService implements OnApplicationShutdown {
     while (this.inFlight.size > 0) await Promise.all([...this.inFlight]);
   }
 
-  async onApplicationShutdown(): Promise<void> {
+  /**
+   * `beforeApplicationShutdown`, not `onApplicationShutdown`.
+   *
+   * Both run during `app.close()`, but TypeORM destroys the connection pool in
+   * `onApplicationShutdown` too, and nothing orders two providers inside one
+   * phase. Draining there is a race with the pool being torn down underneath
+   * it: an accepted delivery still has a token row to write, and it would lose
+   * its connection mid-write — the one outcome the queue is tracked to avoid.
+   * The earlier phase has the pool guaranteed open.
+   *
+   * The flag goes up first because this phase runs while the HTTP server is
+   * still listening: a `resend-verification` arriving mid-drain would otherwise
+   * queue work that nothing is left to wait for. It is dropped instead, which
+   * costs that caller a link they can ask for again, and the response is
+   * unchanged either way — the route is specified to answer without waiting,
+   * so there is nothing for the clock to read here either.
+   */
+  async beforeApplicationShutdown(): Promise<void> {
+    this.draining = true;
     await this.settled();
   }
 
@@ -201,6 +222,13 @@ export class EmailVerificationService implements OnApplicationShutdown {
    * lookup's.
    */
   private queue(work: () => Promise<void>): void {
+    if (this.draining) {
+      this.logger.warn(
+        'Dropped a queued verification mail: the process is shutting down',
+      );
+      return;
+    }
+
     const tracked = work().catch((error: unknown) => {
       this.logger.error(
         'A queued verification mail could not be delivered',
