@@ -42,6 +42,13 @@ const googleProfile = (
 /** A refusal is pointed at by its code, which is what the client sees. */
 const notHosted = { emailHostedByProvider: false };
 
+/** What GoogleStrategy.validate() returns for a profile with no emails. */
+const NO_ADDRESS_RELEASED = {
+  email: null,
+  emailVerified: false,
+  emailHostedByProvider: false,
+};
+
 describe('ExternalIdentityService', () => {
   let service: ExternalIdentityService;
   let identities: AuthIdentity[];
@@ -241,11 +248,17 @@ describe('ExternalIdentityService', () => {
     });
 
     it('refuses when the provider released no address', async () => {
+      // The shape the strategy really produces with no emails — no address
+      // means no verified address and no hosted one, all three at once (see
+      // "reads no emails at all" in google.strategy.spec.ts). With only
+      // `email: null` the verification check never fired, so the test passed
+      // while a real profile was told to confirm an address it never shared.
       const refusal = await refusalOf(
-        service.signIn(googleProfile({ email: null })),
+        service.signIn(googleProfile(NO_ADDRESS_RELEASED)),
       );
 
       expect(refusal.code).toBe(ExternalSignInError.NoEmail);
+      expect(refusal.getStatus()).toBe(HttpStatus.UNAUTHORIZED);
       expect(users).toHaveLength(0);
     });
 

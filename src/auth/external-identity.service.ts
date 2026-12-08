@@ -113,22 +113,27 @@ export class ExternalIdentityService {
     // own account over a change at the provider.
     if (existing) return this.authService.startSessionFor(existing.user);
 
-    // From here on we are about to trust the provider's email, so its own claim
-    // has to hold. An unverified address at the provider is worth nothing: it
-    // is exactly as unproven as one typed into our own signup form.
-    if (!profile.emailVerified) {
-      throw new ExternalSignInRefused(
-        ExternalSignInError.ProviderUnverified,
-        HttpStatus.UNAUTHORIZED,
-        UNVERIFIED_AT_PROVIDER,
-      );
-    }
-
+    // From here on we are about to trust the provider's email, so there has to
+    // be one. Checked before the verification claim, and the order is what
+    // picks the message: a profile with no address also has no verified
+    // address, so the strategy reports both — and asking the person to confirm
+    // an address the provider never shared sends them to fix the wrong thing.
     if (!profile.email) {
       throw new ExternalSignInRefused(
         ExternalSignInError.NoEmail,
         HttpStatus.UNAUTHORIZED,
         NO_EMAIL_AT_PROVIDER,
+      );
+    }
+
+    // And the provider's own claim has to hold. An unverified address at the
+    // provider is worth nothing: it is exactly as unproven as one typed into
+    // our own signup form.
+    if (!profile.emailVerified) {
+      throw new ExternalSignInRefused(
+        ExternalSignInError.ProviderUnverified,
+        HttpStatus.UNAUTHORIZED,
+        UNVERIFIED_AT_PROVIDER,
       );
     }
 

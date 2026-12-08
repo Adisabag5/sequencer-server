@@ -501,7 +501,15 @@ describe('Google sign-in (e2e)', () => {
     });
 
     it('refuses when Google released no address', async () => {
-      googleProfile = { ...googleProfile, email: null };
+      // As the strategy really reports it: no address is also no verified
+      // address. The code has to be no_email, not provider_unverified — the
+      // latter sends the person off to confirm an address Google never shared.
+      googleProfile = {
+        ...googleProfile,
+        email: null,
+        emailVerified: false,
+        emailHostedByProvider: false,
+      };
 
       refusedWith(await callback().expect(302), 'no_email');
       expect(users).toHaveLength(0);
