@@ -1,8 +1,4 @@
-import {
-  ConflictException,
-  Injectable,
-  UnauthorizedException,
-} from '@nestjs/common';
+import { HttpStatus, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { AuthIdentity } from './entities/auth-identity';
@@ -12,6 +8,11 @@ import { UserService } from '../user/user.service';
 import { ProfileService } from '../profile/profile.service';
 import { User } from '../user/entities/user.entity';
 import { sameAddress } from './email-address';
+import { EmailVerificationService } from './email-verification.service';
+import {
+  ExternalSignInError,
+  ExternalSignInRefused,
+} from './external-sign-in-error';
 
 /**
  * What a provider tells us about the person who just signed in.
@@ -26,8 +27,30 @@ export interface ExternalProfile {
   providerUserId: string;
   email: string | null;
   emailVerified: boolean;
+  /**
+   * Whether the provider *is* the mailbox, not merely an account that once
+   * confirmed it — `@gmail.com` for Google.
+   *
+   * The distinction is the whole of the linking rule. `emailVerified` says the
+   * provider confirmed the address at some point for that account, and it
+   * stays true after the mailbox changes hands: an ex-employee's work address,
+   * a lapsed domain, a Google account registered against someone else's
+   * address years ago. Only where the provider hosts the mailbox, and never
+   * reissues it, does its word say who holds it *now*. The strategy decides
+   * this, so the rule here stays provider-agnostic.
+   */
+  emailHostedByProvider: boolean;
   displayName: string | null;
 }
+
+export const NO_EMAIL_AT_PROVIDER =
+  'That account released no email address, so there is nothing to identify ' +
+  'it by here.';
+
+export const LINK_REQUIRED =
+  'An account already exists for that email address. Sign in with its ' +
+  'password: the provider confirming an address it does not host is not ' +
+  'proof of who holds that mailbox today.';
 
 export const UNVERIFIED_AT_PROVIDER =
   'That account has no confirmed email address at the provider, so it cannot ' +
@@ -49,13 +72,19 @@ export const LOCAL_ACCOUNT_UNVERIFIED =
  * The three paths, and why the middle one is the whole point of the task order:
  *
  * 1. **Known identity** — we have seen this provider subject before. Sign in.
- * 2. **Known email, unknown identity** — link the two, *but only if our
- *    account's address was confirmed*. If it was not, refuse. Registering with
- *    someone else's address and waiting for them to use Google is a known
- *    account-takeover path, and this single check is what closes it. It is also
- *    why email verification had to land first.
+ * 2. **Known email, unknown identity** — link the two, *but only if both
+ *    sides prove the address now*. Ours: the account's address was confirmed,
+ *    or registering with someone else's address and waiting for them to use
+ *    Google takes their account. Theirs: the provider hosts the mailbox
+ *    (`emailHostedByProvider`), or a Google account holding a stale claim to
+ *    an address that has since changed hands takes the account of whoever
+ *    holds it today. Either missing, refuse.
  * 3. **Unknown email** — create the account. No password identity at all, which
- *    is what `auth_identities` exists to make possible.
+ *    is what `auth_identities` exists to make possible. Confirmed from the
+ *    provider's word only where that word is current, by the same rule.
+ *
+ * Every refusal is an `ExternalSignInRefused` carrying the code the client is
+ * redirected with — see `ExternalSignInError`.
  */
 @Injectable()
 export class ExternalIdentityService {
@@ -65,6 +94,7 @@ export class ExternalIdentityService {
     private readonly userService: UserService,
     private readonly profileService: ProfileService,
     private readonly authService: AuthService,
+    private readonly emailVerification: EmailVerificationService,
     private readonly dataSource: DataSource,
   ) {}
 
@@ -87,13 +117,18 @@ export class ExternalIdentityService {
     // has to hold. An unverified address at the provider is worth nothing: it
     // is exactly as unproven as one typed into our own signup form.
     if (!profile.emailVerified) {
-      throw new UnauthorizedException(UNVERIFIED_AT_PROVIDER);
+      throw new ExternalSignInRefused(
+        ExternalSignInError.ProviderUnverified,
+        HttpStatus.UNAUTHORIZED,
+        UNVERIFIED_AT_PROVIDER,
+      );
     }
 
     if (!profile.email) {
-      throw new UnauthorizedException(
-        'That account released no email address, so there is nothing to ' +
-          'identify it by here.',
+      throw new ExternalSignInRefused(
+        ExternalSignInError.NoEmail,
+        HttpStatus.UNAUTHORIZED,
+        NO_EMAIL_AT_PROVIDER,
       );
     }
 
@@ -101,13 +136,31 @@ export class ExternalIdentityService {
 
     // Path 2 — the gate.
     if (matched) {
+      // Their side of it, decided before anything is locked: it is a fact
+      // about the provider's profile, not about our row. Refused, the person
+      // still has a way in — the password the account was registered with.
+      if (!profile.emailHostedByProvider) {
+        throw new ExternalSignInRefused(
+          ExternalSignInError.LinkRequired,
+          HttpStatus.CONFLICT,
+          LINK_REQUIRED,
+        );
+      }
+
       return this.authService.startSessionFor(
         await this.link(profile, matched.id),
       );
     }
 
     // Path 3.
-    return this.authService.startSessionFor(await this.createUser(profile));
+    const created = await this.createUser(profile);
+
+    // After the commit, not inside it: the mail is not part of the account,
+    // and `sendTo` never throws — a provider outage must not undo a sign-up
+    // that succeeded. A no-op for an address that is already confirmed.
+    await this.emailVerification.sendTo(created);
+
+    return this.authService.startSessionFor(created);
   }
 
   /**
@@ -136,11 +189,19 @@ export class ExternalIdentityService {
       // match this sign-in was built on is stale, and the honest answer is to
       // refuse rather than link to whatever the row says now.
       if (!user || !sameAddress(user.email, profile.email!)) {
-        throw new ConflictException(ACCOUNT_MOVED);
+        throw new ExternalSignInRefused(
+          ExternalSignInError.AccountMoved,
+          HttpStatus.CONFLICT,
+          ACCOUNT_MOVED,
+        );
       }
 
       if (user.emailVerifiedAt === null) {
-        throw new ConflictException(LOCAL_ACCOUNT_UNVERIFIED);
+        throw new ExternalSignInRefused(
+          ExternalSignInError.AccountUnconfirmed,
+          HttpStatus.CONFLICT,
+          LOCAL_ACCOUNT_UNVERIFIED,
+        );
       }
 
       await manager.save(
@@ -159,11 +220,13 @@ export class ExternalIdentityService {
   /**
    * A brand-new account with no password.
    *
-   * `email_verified_at` is set from the provider's claim rather than left null
-   * and mailed about: the address is already proven, and nagging someone to
-   * confirm an address Google just confirmed would be theatre. It also means
-   * they can later add a password, or link Apple, without being refused by the
-   * gate above.
+   * Confirmed straight away where the provider hosts the mailbox: there its
+   * claim is current, and mailing someone to confirm a Gmail address Google
+   * just confirmed would be theatre. Anywhere else the claim may be years
+   * stale, so the account starts unconfirmed and gets the same link a password
+   * signup does. Unconfirmed accounts work normally, so this costs the person
+   * nothing but a nag — and setting it from a stale claim would make the
+   * account a target for the gate above, which trusts a confirmed address.
    *
    * One transaction, for the same reason signup is: a committed user with no
    * identity is an account nobody can ever sign in to.
@@ -173,7 +236,7 @@ export class ExternalIdentityService {
       const user = await manager.save(
         manager.create(User, {
           email: profile.email!,
-          emailVerifiedAt: new Date(),
+          emailVerifiedAt: profile.emailHostedByProvider ? new Date() : null,
         }),
       );
       await this.profileService.createForUser(manager, user.id, user.email);

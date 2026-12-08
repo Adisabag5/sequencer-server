@@ -106,6 +106,9 @@ src/
     entities/auth-identity.ts   one row per provider; the password hash lives HERE
     enums/auth-provider.enum.ts   AuthProvider.PASSWORD | GOOGLE (APPLE comes later)
     external-identity.service.ts   links/creates from a provider profile — the GATE
+    external-sign-in-error.ts   the refusal codes the client is redirected with — a
+                            contract with Pulse; renaming one breaks the deployed client
+    oauth-callback.filter.ts    turns EVERY callback failure into a 302 back to Pulse
     oauth-state.store.ts    the OAuth `state`, in a cookie — no session store
     google-auth.module.ts   DYNAMIC: registers the routes only if the creds exist;
                             registered from AppModule, and imports AuthModule
@@ -150,7 +153,7 @@ ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron
 | POST | `/api/v1/auth/verify-email` | EmailVerificationService.verify | `@Public()`; **200**; one 400 for unknown/expired/used |
 | POST | `/api/v1/auth/resend-verification` | resendTo | `@Public()`; **200** whatever the address; strict budget |
 | GET | `/api/v1/auth/google` | GoogleAuthGuard | `@Public()`; 302 to Google. **Only if configured** |
-| GET | `/api/v1/auth/google/callback` | ExternalIdentityService.signIn | `@Public()`; **302** + refresh cookie; 401/409 |
+| GET | `/api/v1/auth/google/callback` | ExternalIdentityService.signIn | `@Public()`; **always 302**: `/auth/callback` + refresh cookie, or `?error=<code>` |
 | GET | `/api/v1/profiles/me` | ProfileService.findMine | own profile, **plus `emailVerified`** |
 | PATCH | `/api/v1/profiles/me` | update | 409 if the username is taken |
 | GET | `/api/v1/profiles/:username` | findByUsername | 404 if missing |
@@ -374,18 +377,29 @@ strategy and changes nothing here. Three paths:
 1. **Known identity** — seen this provider subject before, sign in. It deliberately does
    *not* re-check the provider's `email_verified` here; the link was established once, and
    re-deciding it every sign-in would lock someone out over a change at Google.
-2. **Known email, new identity** — link the two, **but only if our account's address is
-   confirmed**. If not, 409. This single check is what the whole email-verification task
-   existed to make possible: registering with someone else's address and waiting for them
-   to use Google is a known account-takeover path. The account is re-read `FOR UPDATE` and
+2. **Known email, new identity** — link the two, **but only if both sides prove the address
+   *now***. Ours: the account's address is confirmed, or registering with someone else's
+   address and waiting for them to use Google is a known account-takeover path — this is
+   what the whole email-verification task existed to make possible (`account_unconfirmed`).
+   Theirs: **the provider hosts the mailbox** (`emailHostedByProvider`; `link_required`
+   otherwise). Google's `email_verified` means Google confirmed the address *once, for that
+   Google account*, and it stays true after the mailbox changes hands — an ex-employee's
+   work address, a lapsed domain, a Google account registered against a third-party
+   address. Only for `@gmail.com`/`@googlemail.com` is it a statement about who holds the
+   mailbox today, so only those link automatically; everyone else signs in with the password
+   the account already has. Workspace domains are *not* trusted, though Google hosts them:
+   the organisation reassigns addresses, which is exactly how a claim goes stale. The
+   hosted check comes first and needs no lock. The account is re-read `FOR UPDATE` and
    both facts — still this address, still confirmed — are checked again inside the lock: the
    gate is a read followed by a write that trusts it, and `PATCH /user/:id` can change an
    address and withdraw its verification in between. `findByEmail` only answers which row to
    lock; nothing is decided from it.
-3. **Unknown email** — create the account, with no password identity at all, and set
-   `email_verified_at` from the provider's claim. Nagging someone to confirm an address
-   Google just confirmed would be theatre, and leaving it null would trip the gate above if
-   they later link Apple.
+3. **Unknown email** — create the account, with no password identity at all. Confirmed
+   from the provider's claim **only where the provider hosts the mailbox**: nagging someone
+   to confirm a Gmail address Google just confirmed would be theatre. Anywhere else the
+   account starts unconfirmed and gets the same link a password signup does, sent after the
+   transaction commits. That costs nothing — unconfirmed accounts work normally — while
+   confirming from a stale claim would make the account one the gate above trusts.
 
 - **Matched on the provider's `sub`, never the email.** An address can move between Google
   accounts; the subject cannot, so matching on email would eventually hand one person's
@@ -393,6 +407,22 @@ strategy and changes nothing here. Three paths:
 - **`emailVerified` is `=== true`, not truthy and not defaulted.** An absent or unexpected
   claim reads as *not verified* — failing closed costs a refused sign-in someone will
   report, while failing open reopens the takeover path.
+- **Which domains a provider hosts is the strategy's decision**
+  (`isGoogleHostedAddress` in `google.strategy.ts`), carried as a boolean on
+  `ExternalProfile`. The service reads the flag and never a domain, so Apple's strategy
+  sets it for its own relay addresses and nothing here changes.
+- **Every way out of the callback is a 302 to Pulse** (`OAuthCallbackFilter`). The callback
+  is the *browser* being redirected by Google, so no client code is waiting on the response:
+  a JSON 401 or 409 was a raw error page Pulse could do nothing with. A failure now
+  redirects to `APP_URL/auth/callback?error=<code>` and Pulse picks the words. The codes are
+  in `external-sign-in-error.ts`: `cancelled`, `provider_unverified`, `no_email`,
+  `account_unconfirmed`, `link_required`, `account_moved`, `failed`. The filter is
+  method-scoped and `@Catch()`es everything, because failures come from the guard (a Cancel
+  on the consent screen, a bad `state`) as well as the handler, and a route's filters see
+  its guards' exceptions. A Cancel reaches the guard as an ordinary 401 from passport, so
+  `?error=access_denied` on the request is what tells it apart. A refusal is not logged; a
+  non-HTTP error or a 5xx is, with its stack, since it leaves as the bare code `failed`.
+  The OAuth breadcrumb is cleared on a refusal too.
 - **The callback redirects with no access token in the URL.** Appending one as a query
   param or a fragment puts a live credential in browser history, the `Referer` header and
   anything logging in between. Only the httpOnly cookie crosses; the client then calls
@@ -751,7 +781,7 @@ Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, re
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
 Profiles, collections and beats are in with ownership checks throughout. Every route is
 versioned under `/api/v1`, and signup confirms the address by mail.
-**Current totals: `pnpm test` 223 unit, `pnpm test:e2e` 60 e2e.** Neither suite needs a live
+**Current totals: `pnpm test` 237 unit, `pnpm test:e2e` 67 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with

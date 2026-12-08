@@ -189,14 +189,26 @@ export function sendCallbackRefreshCookie(
 ): void {
   const path = callbackRefreshCookiePath(req);
 
-  res.clearCookie(
-    OAUTH_REFRESH_PATH_COOKIE,
-    oauthRefreshPathCookieOptions(config),
-  );
+  forgetRefreshCookiePath(res, config);
 
   res.cookie(
     REFRESH_COOKIE,
     session.refresh_token,
     refreshCookieOptions(config, path, session.refresh_expires_at),
+  );
+}
+
+/**
+ * Clears the OAuth breadcrumb. Called on every way out of a callback, refused
+ * ones included: a sign-in that failed has used it up exactly as much as one
+ * that worked.
+ */
+export function forgetRefreshCookiePath(
+  res: Response,
+  config: ConfigService,
+): void {
+  res.clearCookie(
+    OAUTH_REFRESH_PATH_COOKIE,
+    oauthRefreshPathCookieOptions(config),
   );
 }

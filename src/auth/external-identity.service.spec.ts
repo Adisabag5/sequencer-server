@@ -1,14 +1,20 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ConflictException, UnauthorizedException } from '@nestjs/common';
+import { HttpStatus } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import {
   ExternalIdentityService,
   ExternalProfile,
   ACCOUNT_MOVED,
+  LINK_REQUIRED,
   LOCAL_ACCOUNT_UNVERIFIED,
   UNVERIFIED_AT_PROVIDER,
 } from './external-identity.service';
+import {
+  ExternalSignInError,
+  ExternalSignInRefused,
+} from './external-sign-in-error';
+import { EmailVerificationService } from './email-verification.service';
 import { AuthIdentity } from './entities/auth-identity';
 import { AuthProvider } from './enums/auth-provider.enum';
 import { AuthService } from './auth.service';
@@ -24,9 +30,17 @@ const googleProfile = (
   providerUserId: 'google-sub-123',
   email: 'adi@example.com',
   emailVerified: true,
+  // The service reads the flag and never the domain: deciding which domains
+  // a provider hosts is the strategy's job (see google.strategy.spec.ts), so
+  // the rule here stays provider-agnostic. Hosted by default, because that is
+  // the path on which linking is allowed at all.
+  emailHostedByProvider: true,
   displayName: 'Adi',
   ...over,
 });
+
+/** A refusal is pointed at by its code, which is what the client sees. */
+const notHosted = { emailHostedByProvider: false };
 
 describe('ExternalIdentityService', () => {
   let service: ExternalIdentityService;
@@ -38,6 +52,9 @@ describe('ExternalIdentityService', () => {
   let userReads: { lock?: unknown }[];
   let profileService: { createForUser: jest.Mock };
   let authService: { startSessionFor: jest.Mock };
+  let emailVerification: { sendTo: jest.Mock };
+  /** True only while a transaction callback is running. */
+  let inTransaction: boolean;
 
   const verifiedUser = (over: Partial<User> = {}) =>
     Object.assign(new User(), {
@@ -52,6 +69,7 @@ describe('ExternalIdentityService', () => {
     users = [];
     saved = [];
     userReads = [];
+    inTransaction = false;
     let nextIdentityId = 1;
     let nextUserId = 10;
 
@@ -122,9 +140,12 @@ describe('ExternalIdentityService', () => {
       ),
     };
 
+    emailVerification = { sendTo: jest.fn().mockResolvedValue(undefined) };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         ExternalIdentityService,
+        { provide: EmailVerificationService, useValue: emailVerification },
         { provide: getRepositoryToken(AuthIdentity), useValue: identityRepo },
         { provide: UserService, useValue: userService },
         { provide: ProfileService, useValue: profileService },
@@ -132,7 +153,14 @@ describe('ExternalIdentityService', () => {
         {
           provide: DataSource,
           useValue: {
-            transaction: (cb: (m: unknown) => unknown) => cb(manager),
+            transaction: async (cb: (m: unknown) => unknown) => {
+              inTransaction = true;
+              try {
+                return await cb(manager);
+              } finally {
+                inTransaction = false;
+              }
+            },
           },
         },
       ],
@@ -191,33 +219,33 @@ describe('ExternalIdentityService', () => {
       users.push(user);
       userService.findByEmail.mockResolvedValue(user);
 
-      await expect(service.signIn(googleProfile())).rejects.toBeInstanceOf(
-        ConflictException,
-      );
-      expect(await messageOf(service.signIn(googleProfile()))).toBe(
-        LOCAL_ACCOUNT_UNVERIFIED,
-      );
+      const refusal = await refusalOf(service.signIn(googleProfile()));
+
+      expect(refusal.code).toBe(ExternalSignInError.AccountUnconfirmed);
+      expect(refusal.getStatus()).toBe(HttpStatus.CONFLICT);
+      expect(refusal.message).toBe(LOCAL_ACCOUNT_UNVERIFIED);
       // Nothing was linked and no session was started.
       expect(identities).toHaveLength(0);
       expect(authService.startSessionFor).not.toHaveBeenCalled();
     });
 
     it('refuses when the PROVIDER has not confirmed the address', async () => {
-      await expect(
+      const refusal = await refusalOf(
         service.signIn(googleProfile({ emailVerified: false })),
-      ).rejects.toBeInstanceOf(UnauthorizedException);
-      expect(
-        await messageOf(
-          service.signIn(googleProfile({ emailVerified: false })),
-        ),
-      ).toBe(UNVERIFIED_AT_PROVIDER);
+      );
+
+      expect(refusal.code).toBe(ExternalSignInError.ProviderUnverified);
+      expect(refusal.getStatus()).toBe(HttpStatus.UNAUTHORIZED);
+      expect(refusal.message).toBe(UNVERIFIED_AT_PROVIDER);
       expect(users).toHaveLength(0);
     });
 
     it('refuses when the provider released no address', async () => {
-      await expect(
+      const refusal = await refusalOf(
         service.signIn(googleProfile({ email: null })),
-      ).rejects.toBeInstanceOf(UnauthorizedException);
+      );
+
+      expect(refusal.code).toBe(ExternalSignInError.NoEmail);
       expect(users).toHaveLength(0);
     });
 
@@ -265,12 +293,10 @@ describe('ExternalIdentityService', () => {
       userService.findByEmail.mockResolvedValue(verifiedUser());
       users.push(verifiedUser({ email: 'someone-else@example.com' }));
 
-      await expect(service.signIn(googleProfile())).rejects.toBeInstanceOf(
-        ConflictException,
-      );
-      expect(await messageOf(service.signIn(googleProfile()))).toBe(
-        ACCOUNT_MOVED,
-      );
+      const refusal = await refusalOf(service.signIn(googleProfile()));
+
+      expect(refusal.code).toBe(ExternalSignInError.AccountMoved);
+      expect(refusal.message).toBe(ACCOUNT_MOVED);
       expect(identities).toHaveLength(0);
       expect(authService.startSessionFor).not.toHaveBeenCalled();
     });
@@ -279,10 +305,66 @@ describe('ExternalIdentityService', () => {
       // Deleted mid-flight. There is nothing to link to, and nothing to guess.
       userService.findByEmail.mockResolvedValue(verifiedUser());
 
-      await expect(service.signIn(googleProfile())).rejects.toBeInstanceOf(
-        ConflictException,
-      );
+      const refusal = await refusalOf(service.signIn(googleProfile()));
+
+      expect(refusal.code).toBe(ExternalSignInError.AccountMoved);
       expect(identities).toHaveLength(0);
+    });
+
+    /**
+     * The review finding behind this rule: `email_verified` says the provider
+     * confirmed the address once, for that account, and it stays true after
+     * the mailbox changes hands. Someone holding an old Google account for
+     * `alice@oldcorp.com` would otherwise be linked straight into the Pulse
+     * account the address's *current* owner registered and confirmed.
+     */
+    describe('an address the provider does not host', () => {
+      it('is not linked, even to a confirmed account', async () => {
+        const user = verifiedUser();
+        users.push(user);
+        userService.findByEmail.mockResolvedValue(user);
+
+        const refusal = await refusalOf(
+          service.signIn(googleProfile(notHosted)),
+        );
+
+        expect(refusal.code).toBe(ExternalSignInError.LinkRequired);
+        expect(refusal.getStatus()).toBe(HttpStatus.CONFLICT);
+        expect(refusal.message).toBe(LINK_REQUIRED);
+        expect(identities).toHaveLength(0);
+        expect(authService.startSessionFor).not.toHaveBeenCalled();
+      });
+
+      it('is refused before the account row is locked', async () => {
+        // A fact about the provider's profile, not about our row: there is
+        // nothing to hold the row for.
+        const user = verifiedUser();
+        users.push(user);
+        userService.findByEmail.mockResolvedValue(user);
+
+        await refusalOf(service.signIn(googleProfile(notHosted)));
+
+        expect(userReads).toHaveLength(0);
+      });
+
+      it('does not change how a KNOWN identity signs in', async () => {
+        // Path 1 decides nothing from the address: the link already exists.
+        const user = verifiedUser();
+        users.push(user);
+        identities.push(
+          Object.assign(new AuthIdentity(), {
+            id: '1',
+            userId: '1',
+            provider: AuthProvider.GOOGLE,
+            providerUserId: 'google-sub-123',
+            passwordHash: null,
+          }),
+        );
+
+        await service.signIn(googleProfile(notHosted));
+
+        expect(authService.startSessionFor).toHaveBeenCalledWith(user);
+      });
     });
   });
 
@@ -307,12 +389,42 @@ describe('ExternalIdentityService', () => {
       );
     });
 
-    it('marks the address confirmed from the provider s claim', async () => {
+    it('marks a hosted address confirmed from the provider s claim', async () => {
       await service.signIn(googleProfile({ email: 'new@example.com' }));
 
-      // Not null-and-mail-them: Google already proved it, and leaving it unset
-      // would nag them AND trip the gate above if they later link Apple.
+      // Not null-and-mail-them: where Google hosts the mailbox its word is
+      // current, and leaving it unset would nag them AND trip the gate above
+      // if they later link another provider.
       expect(users[0].emailVerifiedAt).toBeInstanceOf(Date);
+    });
+
+    it('leaves any other address unconfirmed, and mails the link', async () => {
+      await service.signIn(
+        googleProfile({ email: 'new@example.com', ...notHosted }),
+      );
+
+      // The claim may be years stale. Confirmed from it, the account would be
+      // one the gate above trusts — for an address nobody proved.
+      expect(users[0].emailVerifiedAt).toBeNull();
+      expect(emailVerification.sendTo).toHaveBeenCalledWith(users[0]);
+      // Unconfirmed accounts work normally: the sign-in still goes through.
+      expect(authService.startSessionFor).toHaveBeenCalledWith(users[0]);
+    });
+
+    it('mails after the account is committed, not inside the transaction', async () => {
+      // sendTo never throws, but it does wait on the mail provider; holding a
+      // transaction open across that is lock time bought for nothing.
+      const sentInsideTransaction: boolean[] = [];
+      emailVerification.sendTo.mockImplementation(() => {
+        sentInsideTransaction.push(inTransaction);
+        return Promise.resolve();
+      });
+
+      await service.signIn(
+        googleProfile({ email: 'new@example.com', ...notHosted }),
+      );
+
+      expect(sentInsideTransaction).toEqual([false]);
     });
 
     it('creates all three rows through one transaction', async () => {
@@ -325,11 +437,15 @@ describe('ExternalIdentityService', () => {
   });
 });
 
-async function messageOf(promise: Promise<unknown>): Promise<string> {
+async function refusalOf(
+  promise: Promise<unknown>,
+): Promise<ExternalSignInRefused> {
   try {
     await promise;
-    return 'did not throw';
   } catch (error) {
-    return (error as Error).message;
+    expect(error).toBeInstanceOf(ExternalSignInRefused);
+    return error as ExternalSignInRefused;
   }
+
+  throw new Error('expected the sign-in to be refused, and it was not');
 }
