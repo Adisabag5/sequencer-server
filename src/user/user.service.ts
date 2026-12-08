@@ -93,21 +93,26 @@ export class UserService {
     return user;
   }
 
+  /**
+   * The admin edit.
+   *
+   * Every read it decides from happens inside the transaction, under a write
+   * lock on the account row, because the address and its verification are one
+   * fact and something else is writing the other half of it: redeeming a
+   * verification link sets `email_verified_at` for the address the row had
+   * when the link was mailed. Decided from a read taken outside the lock, the
+   * interleaving is admin reads the row (unverified) -> redemption commits
+   * `email_verified_at` -> admin commits the new address, and since a diffed
+   * save only writes the columns it saw change, the timestamp redemption just
+   * set stays behind on an address nobody proved. That is the bypass the reset
+   * below exists to close, reached from a third side.
+   *
+   * So the row is re-read `FOR UPDATE`, and the new address and the cleared
+   * timestamp go out as one explicit UPDATE naming both columns, rather than
+   * as whatever a diff against a stale copy happens to contain.
+   */
   async update(id: string, updateUserDto: UpdateUserDto) {
-    const user = await this.findOne(id);
     const { email, password } = updateUserDto;
-
-    if (email && email !== user.email) {
-      const existing = await this.userRepo.findOneBy({ email });
-      if (existing) throw new ConflictException('Email already registered');
-      user.email = email;
-      // A changed address is an unconfirmed address. Without this line the
-      // verification is trivially bypassed: confirm an address you own, then
-      // change it to the one you want, and the account reads as verified for
-      // an address nobody proved. That is the exact takeover path verification
-      // exists to close, so the reset belongs next to the assignment.
-      user.emailVerifiedAt = null;
-    }
 
     // Hashed before the transaction opens, not inside it. bcrypt at 10 rounds
     // is deliberately ~100ms of CPU, and spending it with a row locked is lock
@@ -119,13 +124,36 @@ export class UserService {
     // committed — and a request that reported failure had in fact changed the
     // address, cleared its verification, and kept the old password.
     return this.dataSource.transaction(async (manager) => {
-      const saved = await manager.save(user);
+      const user = await manager.findOne(User, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!user) throw new NotFoundException(`User ${id} not found`);
+
+      if (email && email !== user.email) {
+        const taken = await manager.findOneBy(User, { email });
+        if (taken) throw new ConflictException('Email already registered');
+
+        // Both columns in one statement. A changed address is an unconfirmed
+        // address: without clearing this, verification is trivially bypassed —
+        // confirm an address you own, then change it to the one you want, and
+        // the account reads as verified for an address nobody proved.
+        await manager.update(
+          User,
+          { id: user.id },
+          { email, emailVerifiedAt: null },
+        );
+
+        user.email = email;
+        user.emailVerifiedAt = null;
+      }
 
       if (passwordHash) {
         await this.writePasswordIdentity(manager, user.id, passwordHash);
       }
 
-      return saved;
+      return user;
     });
   }
 

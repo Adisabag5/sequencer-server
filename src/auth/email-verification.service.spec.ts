@@ -27,6 +27,8 @@ describe('EmailVerificationService', () => {
   let users: User[];
   let sent: Mail[];
   let userService: { findByEmail: jest.Mock };
+  /** Every read of a user row made inside redemption, with its options. */
+  let userReads: { lock?: unknown }[];
 
   const unverified = (over: Partial<User> = {}) =>
     Object.assign(new User(), {
@@ -40,6 +42,7 @@ describe('EmailVerificationService', () => {
     rows = [];
     users = [];
     sent = [];
+    userReads = [];
     userService = { findByEmail: jest.fn().mockResolvedValue(null) };
 
     let nextId = 1;
@@ -70,13 +73,17 @@ describe('EmailVerificationService', () => {
     const manager = {
       findOne: (
         entity: unknown,
-        { where }: { where: Record<string, string> },
+        options: { where: Record<string, string>; lock?: unknown },
       ) => {
+        const { where } = options;
         if (entity === EmailVerificationToken) {
           return Promise.resolve(
             rows.find((r) => r.tokenHash === where.tokenHash) ?? null,
           );
         }
+        // A fake cannot model `FOR UPDATE`; what it can do is remember that it
+        // was asked for, which is what the spec below checks.
+        userReads.push(options);
         return Promise.resolve(users.find((u) => u.id === where.id) ?? null);
       },
       update: (
@@ -256,6 +263,22 @@ describe('EmailVerificationService', () => {
         expect(users[0].emailVerifiedAt).toBeNull();
       });
 
+      /**
+       * The check above is a read of the address followed by a write that
+       * trusts it, and `PATCH /user/:id` can commit a new address in between.
+       * Holding the row for the length of the decision is what makes the two
+       * one fact: unlocked, the account ends up marked verified for an address
+       * nobody proved, which is the bypass the check exists to close.
+       */
+      it('holds the account row while it decides', async () => {
+        const token = await issueFor();
+
+        await service.verify(token);
+
+        expect(userReads).toHaveLength(1);
+        expect(userReads[0].lock).toEqual({ mode: 'pessimistic_write' });
+      });
+
       it('says the same thing it says about every other bad token', async () => {
         const token = await issueFor();
         users[0].email = 'someone-else@example.com';
@@ -309,7 +332,8 @@ describe('EmailVerificationService', () => {
     it('sends a fresh link for a pending address', async () => {
       userService.findByEmail.mockResolvedValue(unverified());
 
-      await service.resendTo('adi@example.com');
+      service.resendTo('adi@example.com');
+      await service.settled();
 
       expect(sent).toHaveLength(1);
       expect(rows).toHaveLength(1);
@@ -325,7 +349,8 @@ describe('EmailVerificationService', () => {
       const messages: string[] = [];
       for (const user of cases) {
         userService.findByEmail.mockResolvedValue(user);
-        messages.push((await service.resendTo('whoever@example.com')).message);
+        messages.push(service.resendTo('whoever@example.com').message);
+        await service.settled();
       }
 
       expect(new Set(messages).size).toBe(1);
@@ -334,10 +359,34 @@ describe('EmailVerificationService', () => {
     it('sends nothing for an unknown address', async () => {
       userService.findByEmail.mockResolvedValue(null);
 
-      await service.resendTo('ghost@example.com');
+      service.resendTo('ghost@example.com');
+      await service.settled();
 
       expect(sent).toHaveLength(0);
       expect(rows).toHaveLength(0);
+    });
+
+    /**
+     * Identical response bodies were not enough. Only a pending account did a
+     * token write and an HTTP round trip to the mail provider, so the response
+     * took measurably longer for one — and the route answered "does this
+     * address have an unconfirmed account here?" in its timing instead of its
+     * text. Nothing about the address may be awaited before the answer.
+     */
+    it('answers before any of the work it implies', async () => {
+      userService.findByEmail.mockResolvedValue(unverified());
+
+      service.resendTo('adi@example.com');
+
+      // The answer is already in the caller's hands: no token row, and no
+      // request to the mail provider, has happened yet.
+      expect(rows).toHaveLength(0);
+      expect(sent).toHaveLength(0);
+
+      await service.settled();
+
+      expect(rows).toHaveLength(1);
+      expect(sent).toHaveLength(1);
     });
 
     it('sends nothing for an address that is already confirmed', async () => {
@@ -345,9 +394,60 @@ describe('EmailVerificationService', () => {
         unverified({ emailVerifiedAt: new Date() }),
       );
 
-      await service.resendTo('adi@example.com');
+      service.resendTo('adi@example.com');
+      await service.settled();
 
       expect(sent).toHaveLength(0);
+    });
+  });
+
+  /**
+   * The drain runs in `beforeApplicationShutdown`, not
+   * `onApplicationShutdown`, because TypeORM destroys the connection pool in
+   * the latter and nothing orders two providers inside one phase. An accepted
+   * delivery still has a token row to write, so draining alongside the
+   * teardown is a race it can lose mid-write.
+   */
+  describe('shutdown', () => {
+    it('waits for work already accepted', async () => {
+      userService.findByEmail.mockResolvedValue(unverified());
+
+      service.resendTo('adi@example.com');
+      await service.beforeApplicationShutdown();
+
+      // The link is fully sent by the time the hook resolves — which is the
+      // whole reason in-flight deliveries are tracked rather than dropped.
+      expect(rows).toHaveLength(1);
+      expect(sent).toHaveLength(1);
+    });
+
+    it('drains in the phase that still has a database', () => {
+      // A compile-time assertion as much as a runtime one: the hook Nest calls
+      // is the one named here, and the earlier phase is the only one with the
+      // pool guaranteed open.
+      expect(typeof service.beforeApplicationShutdown).toBe('function');
+      expect(
+        (service as unknown as Record<string, unknown>).onApplicationShutdown,
+      ).toBeUndefined();
+    });
+
+    it('stops accepting new work once the drain has started', async () => {
+      userService.findByEmail.mockResolvedValue(unverified());
+      await service.beforeApplicationShutdown();
+
+      // This phase runs while the HTTP server is still listening, so a request
+      // can arrive mid-drain. Queuing it would leave work nothing is waiting
+      // for, to be cut off when the pool closes.
+      const answer = service.resendTo('adi@example.com');
+      await service.settled();
+
+      expect(rows).toHaveLength(0);
+      expect(sent).toHaveLength(0);
+      // The caller is told the same thing either way: the route is specified
+      // to answer without waiting, so its answer carries no state.
+      expect(answer.message).toBe(
+        service.resendTo('someone@example.com').message,
+      );
     });
   });
 });

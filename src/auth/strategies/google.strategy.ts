@@ -8,6 +8,22 @@ import { CookieStateStore } from '../oauth-state.store';
 import { NodeEnv } from '../../config/env.validation';
 
 /**
+ * The domains whose mailboxes Google itself hosts, and never reissues.
+ *
+ * Deliberately not "any account with an `hd` claim". A Workspace domain is
+ * hosted by Google but owned by an organisation, which reassigns addresses when
+ * people leave — the exact way a verified claim goes stale. Only for these two
+ * is Google's `email_verified` a statement about who holds the mailbox today.
+ */
+const GOOGLE_HOSTED_DOMAINS = new Set(['gmail.com', 'googlemail.com']);
+
+export function isGoogleHostedAddress(email: string): boolean {
+  const at = email.lastIndexOf('@');
+
+  return at > 0 && GOOGLE_HOSTED_DOMAINS.has(email.slice(at + 1).toLowerCase());
+}
+
+/**
  * The OAuth dance with Google, and nothing else.
  *
  * It deliberately does no linking, no account creation and no session work: it
@@ -63,11 +79,12 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
     profile: Profile,
   ): ExternalProfile {
     const primary = profile.emails?.[0];
+    const email = primary?.value ?? null;
 
     return {
       provider: AuthProvider.GOOGLE,
       providerUserId: profile.id,
-      email: primary?.value ?? null,
+      email,
       // === true, not truthy, and not `?? true`. The value comes straight from
       // Google's email_verified claim (lib/profile/openid.js), so it is a JSON
       // boolean today — but an absent or unexpected claim must read as "not
@@ -75,6 +92,8 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
       // this feature exists to close, and failing closed only costs a refused
       // sign-in that someone will report.
       emailVerified: primary?.verified === true,
+      // Fails closed the same way: no address is not a hosted address.
+      emailHostedByProvider: email !== null && isGoogleHostedAddress(email),
       displayName: profile.displayName ?? null,
     };
   }

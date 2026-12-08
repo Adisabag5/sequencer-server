@@ -14,6 +14,7 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
 import { THROTTLERS } from './config/throttle';
 import { GoogleAuthModule } from './auth/google-auth.module';
+import { createDataSource } from './config/data-source-factory';
 
 @Module({
   imports: [
@@ -52,6 +53,11 @@ import { GoogleAuthModule } from './auth/google-auth.module';
           migrationsRun: isProduction,
         };
       },
+
+      // Not Nest's default factory: the schema rewrite has to be held off
+      // until the database has been inspected, and a failure must not leave a
+      // pool open behind it. See config/data-source-factory.ts.
+      dataSourceFactory: (options) => createDataSource(options!),
     }),
 
     UserModule,

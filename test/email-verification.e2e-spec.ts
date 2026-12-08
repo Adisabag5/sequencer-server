@@ -427,6 +427,14 @@ describe('Email verification (e2e)', () => {
   });
 
   describe('POST /auth/resend-verification', () => {
+    /**
+     * The route answers before the mail is dealt with, deliberately — see
+     * resendTo — so the assertions have to wait for the work the *request* did
+     * not wait for. Reaching for a timeout here instead would be a flaky test
+     * dressed up as a passing one.
+     */
+    const delivered = () => app.get(EmailVerificationService).settled();
+
     it('sends another link for a pending address', async () => {
       await signup().expect(201);
 
@@ -434,6 +442,7 @@ describe('Email verification (e2e)', () => {
         .post('/auth/resend-verification')
         .send({ email: credentials.email })
         .expect(200);
+      await delivered();
 
       expect(sent).toHaveLength(2);
       expect(mailedToken(1)).not.toBe(mailedToken(0));
@@ -451,6 +460,7 @@ describe('Email verification (e2e)', () => {
         .post('/auth/resend-verification')
         .send({ email: 'ghost@example.com' })
         .expect(200);
+      await delivered();
 
       expect(known.body).toEqual(unknown.body);
       // ...and the unknown address really did not get mail.

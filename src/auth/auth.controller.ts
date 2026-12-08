@@ -207,9 +207,11 @@ export class AuthController {
   @ApiOkResponse({ type: MessageResponseDto })
   @ApiTooManyRequestsResponse({ description: 'Over the strict auth budget.' })
   @Post('resend-verification')
-  resendVerification(
-    @Body() resendVerificationDto: ResendVerificationDto,
-  ): Promise<{ message: string }> {
+  resendVerification(@Body() resendVerificationDto: ResendVerificationDto): {
+    message: string;
+  } {
+    // Not a Promise: the mail is queued and the answer is immediate, so that
+    // how long this takes says nothing about the address. See resendTo.
     return this.emailVerification.resendTo(resendVerificationDto.email);
   }
 

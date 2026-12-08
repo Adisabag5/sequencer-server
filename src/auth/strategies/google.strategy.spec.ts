@@ -1,7 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { Profile } from 'passport-google-oauth20';
-import { GoogleStrategy } from './google.strategy';
+import { GoogleStrategy, isGoogleHostedAddress } from './google.strategy';
 import { AuthProvider } from '../enums/auth-provider.enum';
 
 const ENV: Record<string, string> = {
@@ -45,6 +45,7 @@ describe('GoogleStrategy', () => {
       providerUserId: 'google-sub-123',
       email: 'adi@example.com',
       emailVerified: true,
+      emailHostedByProvider: false,
       displayName: 'Adi Sabag',
     });
   });
@@ -98,6 +99,66 @@ describe('GoogleStrategy', () => {
 
       expect(result.email).toBeNull();
       expect(result.emailVerified).toBe(false);
+    });
+  });
+
+  /**
+   * Whether Google *is* the mailbox. Only then is `email_verified` a statement
+   * about who holds the address today rather than about who held it once —
+   * and the linking gate turns on exactly that.
+   */
+  describe('emailHostedByProvider', () => {
+    const hostedFor = (value: string) =>
+      strategy.validate(
+        'at',
+        'rt',
+        profile({ emails: [{ value, verified: true }] }),
+      ).emailHostedByProvider;
+
+    it('is true for a Gmail address', () => {
+      expect(hostedFor('adi@gmail.com')).toBe(true);
+    });
+
+    it('is true for the legacy googlemail.com domain', () => {
+      expect(hostedFor('adi@googlemail.com')).toBe(true);
+    });
+
+    it('ignores case in the domain, as mail does', () => {
+      expect(hostedFor('Adi@GMail.COM')).toBe(true);
+    });
+
+    it('is false for an address on any other domain', () => {
+      expect(hostedFor('adi@example.com')).toBe(false);
+    });
+
+    it('is false for no address at all', () => {
+      expect(
+        strategy.validate('at', 'rt', profile({ emails: [] }))
+          .emailHostedByProvider,
+      ).toBe(false);
+    });
+  });
+
+  describe('isGoogleHostedAddress', () => {
+    it('does not trust a Workspace domain, though Google hosts it', () => {
+      // Owned by an organisation that reassigns addresses when people leave —
+      // the very way a verified claim goes stale.
+      expect(isGoogleHostedAddress('adi@company.com')).toBe(false);
+    });
+
+    it('reads the domain after the LAST @, not the first', () => {
+      expect(isGoogleHostedAddress('adi@gmail.com@evil.example')).toBe(false);
+    });
+
+    it('matches the domain exactly, not by suffix or prefix', () => {
+      expect(isGoogleHostedAddress('adi@notgmail.com')).toBe(false);
+      expect(isGoogleHostedAddress('adi@mail.gmail.com')).toBe(false);
+      expect(isGoogleHostedAddress('adi@gmail.com.evil.example')).toBe(false);
+    });
+
+    it('is false for something that is not an address', () => {
+      expect(isGoogleHostedAddress('gmail.com')).toBe(false);
+      expect(isGoogleHostedAddress('@gmail.com')).toBe(false);
     });
   });
 });
