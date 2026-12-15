@@ -102,7 +102,15 @@ export class CookieStateStore {
       path: this.options.path,
     });
 
-    if (!expected || !provided || !equal(expected, provided)) {
+    // `provided` is whatever the callback carried, typed or not: a form body
+    // parsed with nested-object support turns `state[a]=1` into an object, and
+    // Buffer.from() on that throws — a 500 for a request that is simply wrong.
+    if (
+      !expected ||
+      typeof provided !== 'string' ||
+      provided.length === 0 ||
+      !equal(expected, provided)
+    ) {
       // No detail. Which half was missing is not useful to a caller and is
       // useful to someone probing.
       callback(null, false, {

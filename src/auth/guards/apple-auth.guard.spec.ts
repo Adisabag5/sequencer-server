@@ -1,5 +1,10 @@
-import { ExecutionContext } from '@nestjs/common';
+import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtModule } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import { generateKeyPairSync } from 'crypto';
 import { AppleAuthGuard } from './apple-auth.guard';
+import { AppleStrategy } from '../strategies/apple.strategy';
 
 /**
  * passport-apple's `authenticate` runs `JSON.parse(req.body.user)` with no
@@ -72,5 +77,115 @@ describe('AppleAuthGuard', () => {
 
   it('copes with no body at all', () => {
     expect(() => sanitise(undefined)).not.toThrow();
+  });
+});
+
+/**
+ * The real guard, the real AppleStrategy, the real passport — only Apple's
+ * network is absent, and nothing here reaches it.
+ *
+ * When someone cancels on Apple's screen, Apple form-POSTs
+ * `error=user_cancelled_authorize` to the callback. passport-oauth2 reads
+ * `error` from `req.query` only, and passport-apple's copy of the body into it
+ * is a no-op under Express 5, where `query` is a getter. Unhandled, passport
+ * sees neither an error nor a code and starts a fresh authorization: the person
+ * who just said no is sent straight back to Apple.
+ */
+describe('AppleAuthGuard with the real strategy', () => {
+  const { privateKey } = generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+
+  const ENV: Record<string, string> = {
+    APPLE_CLIENT_ID: 'com.example.pulse.web',
+    APPLE_TEAM_ID: 'ABCDE12345',
+    APPLE_KEY_ID: 'ABCD123456',
+    APPLE_PRIVATE_KEY: privateKey,
+    APPLE_CALLBACK_URL: 'https://pulse.example.com/api/v1/auth/apple/callback',
+  };
+
+  beforeAll(async () => {
+    // Constructing the strategy is what registers 'apple' with passport.
+    await Test.createTestingModule({
+      imports: [JwtModule.register({})],
+      providers: [
+        AppleStrategy,
+        { provide: ConfigService, useValue: { get: (k: string) => ENV[k] } },
+      ],
+    }).compile();
+  });
+
+  /** A POST to the callback, with `query` read-only the way Express 5 has it. */
+  const callbackPost = (body: Record<string, string>) => {
+    const res = {
+      statusCode: 200,
+      setHeader: jest.fn(),
+      end: jest.fn(),
+      cookie: jest.fn(),
+      clearCookie: jest.fn(),
+    };
+    const req = Object.create(
+      Object.defineProperty({}, 'query', {
+        get: () => ({}),
+        enumerable: true,
+      }),
+    ) as Record<string, unknown>;
+    Object.assign(req, { method: 'POST', body, cookies: {}, headers: {}, res });
+    res.statusCode = 200;
+
+    const context = {
+      switchToHttp: () => ({ getRequest: () => req, getResponse: () => res }),
+    } as unknown as ExecutionContext;
+
+    return { req, res, context };
+  };
+
+  /** Lets passport's async steps run before we look at the response. */
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  const redirectedTo = (res: { setHeader: jest.Mock }) =>
+    (res.setHeader.mock.calls as [string, string][]).find(
+      ([name]) => name === 'Location',
+    )?.[1];
+
+  it('refuses a cancelled sign-in instead of starting a new one', async () => {
+    const { res, context } = callbackPost({
+      error: 'user_cancelled_authorize',
+      state: 'abc',
+    });
+
+    expect(() => new AppleAuthGuard().canActivate(context)).toThrow(
+      new UnauthorizedException('Apple sign-in was cancelled.'),
+    );
+    await settle();
+
+    expect(redirectedTo(res)).toBeUndefined();
+  });
+
+  it('refuses any other error Apple posts, too', async () => {
+    const { res, context } = callbackPost({ error: 'invalid_request' });
+
+    expect(() => new AppleAuthGuard().canActivate(context)).toThrow(
+      UnauthorizedException,
+    );
+    await settle();
+
+    expect(redirectedTo(res)).toBeUndefined();
+  });
+
+  it('is what stands between a cancel and the redirect loop', async () => {
+    // The control: a body with neither error nor code does reach passport, and
+    // passport answers it by redirecting to Apple. That is exactly what a
+    // cancel would get without the check above.
+    const { res, context } = callbackPost({});
+
+    void new AppleAuthGuard().canActivate(context);
+    for (let i = 0; i < 5 && !redirectedTo(res); i++) await settle();
+
+    expect(redirectedTo(res)).toMatch(
+      /^https:\/\/appleid\.apple\.com\/auth\/authorize/,
+    );
   });
 });

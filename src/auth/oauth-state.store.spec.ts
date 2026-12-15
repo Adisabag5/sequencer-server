@@ -131,6 +131,24 @@ describe('CookieStateStore', () => {
       expect(ok()).toBe(false);
     });
 
+    it('refuses a state that is not a string, rather than throwing', () => {
+      // A form body parsed with nested-object support turns `state[a]=1` into
+      // an object. Buffer.from() throws on that, which would be a 500 for a
+      // request that is merely malformed.
+      const { done, ok } = verified();
+      const notAString = { a: '1' } as unknown as string;
+
+      expect(() =>
+        store().verify(
+          request({ oauth_state_google: 'abc' }),
+          notAString,
+          {},
+          done,
+        ),
+      ).not.toThrow();
+      expect(ok()).toBe(false);
+    });
+
     it('says nothing about which half was wrong', () => {
       const { done, call } = verified();
 
