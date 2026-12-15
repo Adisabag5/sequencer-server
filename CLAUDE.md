@@ -26,7 +26,7 @@ depends on it, and no task needs it: every rule that affects code is in this fil
 
 Node 24 LTS (`.nvmrc`) · TypeScript 5.7 (ESM `nodenext`, `strictNullChecks` on, `noImplicitAny` off)
 NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger` 11 · `bcrypt`
-· `passport-google-oauth20`
+· `passport-google-oauth20` · `passport-apple`
 · `class-transformer` +
 `class-validator` · `@nestjs/jwt` + `@nestjs/passport` + `passport-jwt` · Jest + Supertest
 · pnpm 10.33 (pinned via `packageManager`)
@@ -104,7 +104,7 @@ src/
     entities/refresh-token.ts   one row per session; sha256 hash, expiry, revoked_at/reason
     entities/email-verification-token.ts   same shape; sha256 hash, expiry, used_at
     entities/auth-identity.ts   one row per provider; the password hash lives HERE
-    enums/auth-provider.enum.ts   AuthProvider.PASSWORD | GOOGLE (APPLE comes later)
+    enums/auth-provider.enum.ts   AuthProvider.PASSWORD | GOOGLE | APPLE
     external-identity.service.ts   links/creates from a provider profile — the GATE
     external-sign-in-error.ts   the refusal codes the client is redirected with — a
                             contract with Pulse; renaming one breaks the deployed client
@@ -115,6 +115,10 @@ src/
     google-auth.controller.ts   GET /auth/google + /callback; redirects, no token in URL
     strategies/google.strategy.ts   'google' — the OAuth dance, nothing else
     guards/google-auth.guard.ts     named, so a test can override it
+    apple-auth.module.ts    DYNAMIC, same bargain as Google's; keyed on APPLE_*
+    apple-auth.controller.ts    GET /auth/apple + POST /callback (Apple form-POSTs)
+    strategies/apple.strategy.ts    'apple' — reads the id_token only; verify arity 6
+    guards/apple-auth.guard.ts      named; answers Apple's posted `error` itself
     strategies/jwt.strategy.ts          'jwt' — Bearer header, access secret
     strategies/jwt-refresh.strategy.ts  'jwt-refresh' — reads the cookie, refresh secret
     guards/jwt-auth.guard.ts            the global guard; lets @Public() through
@@ -154,6 +158,8 @@ ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron
 | POST | `/api/v1/auth/resend-verification` | resendTo | `@Public()`; **200** whatever the address; strict budget |
 | GET | `/api/v1/auth/google` | GoogleAuthGuard | `@Public()`; 302 to Google. **Only if configured** |
 | GET | `/api/v1/auth/google/callback` | ExternalIdentityService.signIn | `@Public()`; **always 302**: `/auth/callback` + refresh cookie, or `?error=<code>` |
+| GET | `/api/v1/auth/apple` | AppleAuthGuard | `@Public()`; 302 to Apple. **Only if configured** |
+| POST | `/api/v1/auth/apple/callback` | ExternalIdentityService.signIn | `@Public()`; a **POST** (`form_post`); always 302, as Google's |
 | GET | `/api/v1/profiles/me` | ProfileService.findMine | own profile, **plus `emailVerified`** |
 | PATCH | `/api/v1/profiles/me` | update | 409 if the username is taken |
 | GET | `/api/v1/profiles/:username` | findByUsername | 404 if missing |
@@ -471,6 +477,37 @@ strategy and changes nothing here. Three paths:
 - `GoogleAuthGuard` is a named class rather than `AuthGuard('google')` inline, because that
   call returns a new class each time and leaves nothing for `overrideGuard()` to target.
 
+## Apple sign-in
+
+The same shape as Google — `AppleAuthModule`, a named guard, a strategy that fills in an
+`ExternalProfile`, the same `ExternalIdentityService` gate and the same
+`OAuthCallbackFilter` — with four differences, each of them a trap:
+
+- **The callback is a POST.** Apple uses `response_mode=form_post`. So the state cookie and
+  the refresh-path note are `SameSite=None; Secure` (a Lax cookie is not sent on a
+  cross-site POST), and `authorizationParams` deletes the `state` passport-apple sets for
+  itself, or passport-oauth2 skips the state store entirely.
+- **There is no `APPLE_CLIENT_SECRET`.** Apple's secret is an ES256 JWT that expires within
+  six months; passport-apple signs one per token exchange from `APPLE_PRIVATE_KEY`.
+- **Identity comes from the id_token alone** — the one from Apple's token endpoint. The
+  `user` form field (name, and email on a first authorization) is part of the body the
+  browser posts, so it is forgeable; only the display name is read from it. The verify
+  callback must have **six** parameters, or passport-oauth2 drops the slot the id_token is in.
+- **`emailHostedByProvider` is true only for `icloud.com`, `me.com`, `mac.com`.** A
+  private-relay address (`@privaterelay.appleid.com`) is not the person's own, so it never
+  links onto an existing account — the match is refused with `link_required`. A relay
+  account we created signs back in through its `sub`, like any other.
+
+Two things passport gets wrong about Apple's callback are handled in `AppleAuthGuard`:
+Apple **posts** `error=user_cancelled_authorize` on a Cancel, and passport-oauth2 reads
+`error` from the query only (passport-apple's copy into `req.query` is a no-op under
+Express 5), so unhandled a Cancel would start a fresh authorization; the guard refuses it
+as `cancelled` instead. And passport-apple runs a bare `JSON.parse` on the `user` field, so
+the guard drops an unparseable one first.
+
+**Never run against Apple.** #29 is blocked on a paid Apple Developer account; no live flow,
+real id_token or token exchange has been executed.
+
 ## Email verification
 
 Signup mails a confirmation link; `POST /auth/verify-email` redeems it and sets
@@ -698,7 +735,9 @@ Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NA
 `JWT_SECRET` (≥32) `JWT_EXPIRES_IN` · `JWT_REFRESH_SECRET` (≥32, **different**)
 `JWT_REFRESH_EXPIRES_IN` · `CORS_ORIGIN` (comma-separated; `credentials: true` forbids `*`)
 · optional `CLIENT_DIST`, `TRUST_PROXY`, `RESEND_API_KEY`, `MAIL_FROM`, `APP_URL`,
-`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`.
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`, `APPLE_CLIENT_ID`
+(the **Services ID**), `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY` (the `.p8`
+contents, not a path), `APPLE_CALLBACK_URL`.
 
 - The `DB_` prefix exists because `@nestjs/config` does **not** override variables already
   present in the environment, so an unprefixed name could lose to the OS or CI.
@@ -735,6 +774,8 @@ Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NA
   production and two in development — deriving it would work in exactly one environment.
   It must also match an authorised redirect URI in the Google console character for
   character, or Google answers `redirect_uri_mismatch`.
+- The five `APPLE_*` keys work the same way, keyed on `APPLE_CLIENT_ID`; Apple requires an
+  HTTPS callback and refuses localhost.
 
 ## Errors
 
@@ -792,7 +833,8 @@ database backups. `DEPLOY.md` is the runbook. Deliberately **one app replica** �
 `migrationsRun` at boot and in-memory rate-limit
 counters both assume a single instance.
 
-Not done, and the obvious next step: Apple sign-in.
+Not done: Apple sign-in is built but never run against Apple — blocked on a paid Apple
+Developer account (#29).
 
 **CI** (`.github/workflows/ci.yml`) runs on every PR and every push to `main`: install,
 `lint:check`, `typecheck`, both suites, `build`. No MySQL, no `.env`. It must stay

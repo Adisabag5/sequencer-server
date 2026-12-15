@@ -89,14 +89,24 @@ function oauthRefreshPathCookieOptions(config: ConfigService): CookieOptions {
   };
 }
 
-/** Called on the request that starts an OAuth sign-in. */
+/**
+ * Called on the request that starts an OAuth sign-in.
+ *
+ * `crossSitePost` is for a provider that form-POSTs its callback from its own
+ * origin — Apple. A Lax cookie is not sent on a cross-site POST, so the note
+ * would never reach the callback and the refresh cookie would fall back to the
+ * callback's own path. SameSite=None needs Secure, and such a provider will not
+ * register a non-HTTPS callback anyway, so both are unconditional there.
+ */
 export function rememberRefreshCookiePath(
   req: Request,
   res: Response,
   config: ConfigService,
+  { crossSitePost = false }: { crossSitePost?: boolean } = {},
 ): void {
   res.cookie(OAUTH_REFRESH_PATH_COOKIE, refreshCookiePath(req), {
     ...oauthRefreshPathCookieOptions(config),
+    ...(crossSitePost ? { sameSite: 'none' as const, secure: true } : {}),
     maxAge: OAUTH_REFRESH_PATH_TTL_MS,
   });
 }

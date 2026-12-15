@@ -14,6 +14,7 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
 import { THROTTLERS } from './config/throttle';
 import { GoogleAuthModule } from './auth/google-auth.module';
+import { AppleAuthModule } from './auth/apple-auth.module';
 import { createDataSource } from './config/data-source-factory';
 
 @Module({
@@ -68,6 +69,7 @@ import { createDataSource } from './config/data-source-factory';
     // module for why that cannot be a runtime check, and why it is registered
     // here rather than inside AuthModule.
     GoogleAuthModule.register(),
+    AppleAuthModule.register(),
 
     HealthModule,
   ],

@@ -113,7 +113,9 @@ export class EnvironmentVariables {
 
   @ValidateIf(
     (env: EnvironmentVariables) =>
-      env.RESEND_API_KEY !== undefined || env.GOOGLE_CLIENT_ID !== undefined,
+      env.RESEND_API_KEY !== undefined ||
+      env.GOOGLE_CLIENT_ID !== undefined ||
+      env.APPLE_CLIENT_ID !== undefined,
   )
   @IsUrl({ require_tld: false, require_protocol: true })
   APP_URL?: string;
@@ -142,6 +144,43 @@ export class EnvironmentVariables {
   @ValidateIf((env: EnvironmentVariables) => env.GOOGLE_CLIENT_ID !== undefined)
   @IsUrl({ require_tld: false, require_protocol: true })
   GOOGLE_CALLBACK_URL?: string;
+
+  /**
+   * Sign in with Apple. Five keys, all required together, because four of them
+   * go into signing the client secret and the fifth is where Apple POSTs back.
+   *
+   * There is no APPLE_CLIENT_SECRET, and that is the point: Apple's client
+   * secret is a JWT signed with APPLE_PRIVATE_KEY that expires within six
+   * months, so it is generated per token exchange rather than pasted here and
+   * left to die on a date nobody wrote down.
+   *
+   * APPLE_CLIENT_ID is the **Services ID**, not the App ID — they look alike
+   * and only one of them works for a web sign-in.
+   */
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  APPLE_CLIENT_ID?: string;
+
+  @ValidateIf((env: EnvironmentVariables) => env.APPLE_CLIENT_ID !== undefined)
+  @IsString()
+  @IsNotEmpty()
+  APPLE_TEAM_ID?: string;
+
+  @ValidateIf((env: EnvironmentVariables) => env.APPLE_CLIENT_ID !== undefined)
+  @IsString()
+  @IsNotEmpty()
+  APPLE_KEY_ID?: string;
+
+  /** The contents of the .p8 file, newlines and all — not a path to it. */
+  @ValidateIf((env: EnvironmentVariables) => env.APPLE_CLIENT_ID !== undefined)
+  @IsString()
+  @IsNotEmpty()
+  APPLE_PRIVATE_KEY?: string;
+
+  @ValidateIf((env: EnvironmentVariables) => env.APPLE_CLIENT_ID !== undefined)
+  @IsUrl({ require_tld: false, require_protocol: true })
+  APPLE_CALLBACK_URL?: string;
 
   /**
    * How many reverse proxies sit in front of the app — 1 behind the nginx in
