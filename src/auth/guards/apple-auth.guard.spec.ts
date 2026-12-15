@@ -1,10 +1,17 @@
-import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import { ExecutionContext } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import { generateKeyPairSync } from 'crypto';
 import { AppleAuthGuard } from './apple-auth.guard';
 import { AppleStrategy } from '../strategies/apple.strategy';
+import {
+  ExternalSignInError,
+  ExternalSignInRefused,
+} from '../external-sign-in-error';
+
+const newGuard = () =>
+  new AppleAuthGuard({ get: () => undefined } as unknown as ConfigService);
 
 /**
  * passport-apple's `authenticate` runs `JSON.parse(req.body.user)` with no
@@ -15,7 +22,8 @@ import { AppleStrategy } from '../strategies/apple.strategy';
  */
 describe('AppleAuthGuard', () => {
   const contextWith = (body: unknown) => {
-    const req = { body };
+    // A callback, so the start-only path-cookie note stays out of these.
+    const req = { body, originalUrl: '/api/v1/auth/apple/callback' };
 
     return {
       req,
@@ -28,7 +36,7 @@ describe('AppleAuthGuard', () => {
   /** Runs only the sanitising half; passport itself is not under test. */
   const sanitise = (body: unknown) => {
     const { req, context } = contextWith(body);
-    const guard = new AppleAuthGuard();
+    const guard = newGuard();
 
     jest
       .spyOn(
@@ -132,7 +140,14 @@ describe('AppleAuthGuard with the real strategy', () => {
         enumerable: true,
       }),
     ) as Record<string, unknown>;
-    Object.assign(req, { method: 'POST', body, cookies: {}, headers: {}, res });
+    Object.assign(req, {
+      method: 'POST',
+      originalUrl: '/api/v1/auth/apple/callback',
+      body,
+      cookies: {},
+      headers: {},
+      res,
+    });
     res.statusCode = 200;
 
     const context = {
@@ -156,8 +171,17 @@ describe('AppleAuthGuard with the real strategy', () => {
       state: 'abc',
     });
 
-    expect(() => new AppleAuthGuard().canActivate(context)).toThrow(
-      new UnauthorizedException('Apple sign-in was cancelled.'),
+    let thrown: unknown;
+    try {
+      void newGuard().canActivate(context);
+    } catch (e) {
+      thrown = e;
+    }
+
+    // The code is what OAuthCallbackFilter redirects the client with.
+    expect(thrown).toBeInstanceOf(ExternalSignInRefused);
+    expect((thrown as ExternalSignInRefused).code).toBe(
+      ExternalSignInError.Cancelled,
     );
     await settle();
 
@@ -167,8 +191,8 @@ describe('AppleAuthGuard with the real strategy', () => {
   it('refuses any other error Apple posts, too', async () => {
     const { res, context } = callbackPost({ error: 'invalid_request' });
 
-    expect(() => new AppleAuthGuard().canActivate(context)).toThrow(
-      UnauthorizedException,
+    expect(() => newGuard().canActivate(context)).toThrow(
+      expect.objectContaining({ code: ExternalSignInError.Failed }) as Error,
     );
     await settle();
 
@@ -181,7 +205,7 @@ describe('AppleAuthGuard with the real strategy', () => {
     // cancel would get without the check above.
     const { res, context } = callbackPost({});
 
-    void new AppleAuthGuard().canActivate(context);
+    void newGuard().canActivate(context);
     for (let i = 0; i < 5 && !redirectedTo(res); i++) await settle();
 
     expect(redirectedTo(res)).toMatch(

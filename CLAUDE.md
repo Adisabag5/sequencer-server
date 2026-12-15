@@ -49,7 +49,8 @@ NestJS 11 · TypeORM + MySQL (`mysql2`) · `@nestjs/config` · `@nestjs/swagger`
 | list migration state | `pnpm migration:show` |
 | undo the last migration | `pnpm migration:revert` |
 | write a new migration | `pnpm typeorm migration:generate src/migrations/<Name>` |
-| run app + MySQL in Docker | `docker compose up -d --build` (see DEPLOY.md) |
+| run app + MySQL in Docker | `docker compose pull && docker compose up -d` (see DEPLOY.md) |
+| roll the deployed image back | set `APP_IMAGE=` in `.env` **on the VPS**, then `docker compose up -d` |
 | build the image alone | `docker build -t sequencer-server .` |
 | back up the DB (on the VPS) | `ops/backup-db.sh` — dump, verify, rotate; from cron |
 
@@ -78,6 +79,10 @@ src/
     payload.ts             the beat data cap and the JSON body limit, which must agree
     verification.ts        the verification token's size and 24h lifetime
     load-dotenv.ts         reads .env for the decisions made BEFORE ConfigModule exists
+    legacy-password-column.ts   refuses to boot while users.password_hash still exists,
+                           because synchronize would drop it and every hash in it
+    data-source-factory.ts      connects with synchronize off, runs that check, and only
+                           then rewrites the schema; destroys the pool on any failure
     cors.ts                loopback only when NODE_ENV is development or test
     swagger.ts             DOCS_PATH + the Bearer/cookie schemes; dev and test only
   common/
@@ -92,23 +97,28 @@ src/
   mail/                    MailService — Resend over fetch; a logged NO-OP without an
                            API key, which is what lets signup send mail in tests
   auth/                    module, controller, service, dto/, entities/, plus:
-    cookies.ts             REFRESH_COOKIE name + httpOnly/SameSite/Path options
+    cookies.ts             REFRESH_COOKIE name + httpOnly/SameSite/Path options, and the
+                           breadcrumb that carries the client's API base across OAuth
+    email-address.ts       sameAddress(); two decisions turn on it, so it is not copied
     email-verification.service.ts   issues/redeems the confirmation links
     entities/refresh-token.ts   one row per session; sha256 hash, expiry, revoked_at/reason
     entities/email-verification-token.ts   same shape; sha256 hash, expiry, used_at
     entities/auth-identity.ts   one row per provider; the password hash lives HERE
-    enums/auth-provider.enum.ts   AuthProvider.PASSWORD | GOOGLE (APPLE comes later)
+    enums/auth-provider.enum.ts   AuthProvider.PASSWORD | GOOGLE | APPLE
     external-identity.service.ts   links/creates from a provider profile — the GATE
+    external-sign-in-error.ts   the refusal codes the client is redirected with — a
+                            contract with Pulse; renaming one breaks the deployed client
+    oauth-callback.filter.ts    turns EVERY callback failure into a 302 back to Pulse
     oauth-state.store.ts    the OAuth `state`, in a cookie — no session store
     google-auth.module.ts   DYNAMIC: registers the routes only if the creds exist;
                             registered from AppModule, and imports AuthModule
     google-auth.controller.ts   GET /auth/google + /callback; redirects, no token in URL
     strategies/google.strategy.ts   'google' — the OAuth dance, nothing else
     guards/google-auth.guard.ts     named, so a test can override it
-    apple-auth.module.ts    DYNAMIC too; needs all four APPLE_* keys; from AppModule
-    apple-auth.controller.ts    GET /auth/apple + **POST** /callback (form_post)
-    strategies/apple.strategy.ts    'apple' — decodes the id_token, checks iss/aud/exp
-    guards/apple-auth.guard.ts      named; also drops a malformed `user` form field
+    apple-auth.module.ts    DYNAMIC, same bargain as Google's; keyed on APPLE_*
+    apple-auth.controller.ts    GET /auth/apple + POST /callback (Apple form-POSTs)
+    strategies/apple.strategy.ts    'apple' — reads the id_token only; verify arity 6
+    guards/apple-auth.guard.ts      named; answers Apple's posted `error` itself
     strategies/jwt.strategy.ts          'jwt' — Bearer header, access secret
     strategies/jwt-refresh.strategy.ts  'jwt-refresh' — reads the cookie, refresh secret
     guards/jwt-auth.guard.ts            the global guard; lets @Public() through
@@ -123,10 +133,13 @@ src/
                            user.service: findByEmail() returns null, never 404 — login needs that;
                            findForPasswordLogin() returns the user AND the hash, or null.
                            user.entity: NO password_hash — see auth/entities/auth-identity.ts.
-test/                      one suite per flow (auth, versioning, email verification,
-                           Google, Apple); none of them needs a live DB
+test/                      app.e2e-spec.ts and auth.e2e-spec.ts; neither needs a live DB
 Dockerfile                 two-stage image (build, then dist + prod deps only)
-docker-compose.yml         Traefik (TLS) + app + MySQL 8.4; only Traefik publishes a port
+docker-compose.yml         Traefik (TLS) + app + MySQL 8.4; only Traefik publishes a port.
+                           The app image is PULLED from GHCR, never built here
+.github/workflows/
+  ci.yml                   every PR and push to main: lint:check, typecheck, both suites, build
+  deploy.yml               after CI is green on main: build -> GHCR -> approval -> the VPS pulls
 ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron on the VPS
 ```
 
@@ -144,9 +157,9 @@ ops/backup-db.sh           host-side mysqldump -> gzip -> verify -> rotate; cron
 | POST | `/api/v1/auth/verify-email` | EmailVerificationService.verify | `@Public()`; **200**; one 400 for unknown/expired/used |
 | POST | `/api/v1/auth/resend-verification` | resendTo | `@Public()`; **200** whatever the address; strict budget |
 | GET | `/api/v1/auth/google` | GoogleAuthGuard | `@Public()`; 302 to Google. **Only if configured** |
-| GET | `/api/v1/auth/google/callback` | ExternalIdentityService.signIn | `@Public()`; **302** + refresh cookie; 401/409 |
+| GET | `/api/v1/auth/google/callback` | ExternalIdentityService.signIn | `@Public()`; **always 302**: `/auth/callback` + refresh cookie, or `?error=<code>` |
 | GET | `/api/v1/auth/apple` | AppleAuthGuard | `@Public()`; 302 to Apple. **Only if configured** |
-| POST | `/api/v1/auth/apple/callback` | ExternalIdentityService.signIn | `@Public()`; a **POST**, not a GET; **302** + refresh cookie; 401/409 |
+| POST | `/api/v1/auth/apple/callback` | ExternalIdentityService.signIn | `@Public()`; a **POST** (`form_post`); always 302, as Google's |
 | GET | `/api/v1/profiles/me` | ProfileService.findMine | own profile, **plus `emailVerified`** |
 | PATCH | `/api/v1/profiles/me` | update | 409 if the username is taken |
 | GET | `/api/v1/profiles/:username` | findByUsername | 404 if missing |
@@ -344,6 +357,15 @@ verification cleared on a request that reported failure. The bcrypt hash is comp
 the transaction opens: 10 rounds is ~100ms of deliberate CPU, and spending it with a row
 locked buys nothing.
 
+**Every read it decides from is inside that transaction, under `FOR UPDATE`, and the new
+address and the cleared `email_verified_at` go out as one explicit `UPDATE` naming both
+columns.** Not `save()` on an entity read earlier: a diffed save writes only the columns it
+saw change, so an `email_verified_at` that was null when the row was read is simply absent
+from the statement — and a redemption committing in between then survives onto the new
+address, leaving the account verified for an address nobody proved. Which is the bypass the
+clear exists to close, reached from a third side (verification's own lock closes the other
+two).
+
 `UserService` owns the password identity (`setPassword`, and creating it inside `create`'s
 transaction), and `AuthIdentity` is registered with `TypeOrmModule.forFeature` in
 **UserModule** rather than only AuthModule. Reaching for AuthModule instead would be a
@@ -355,20 +377,35 @@ cycle: AuthModule already imports UserModule.
 access token and a rotating refresh cookie, identical to a password sign-in. Google's token
 is never stored or passed around: one session model, one revocation path.
 
-`ExternalIdentityService` holds every decision and is provider-agnostic — Apple reuses it
-unchanged, which is what that shape was for. Three paths:
+`ExternalIdentityService` holds every decision and is provider-agnostic, so Apple adds a
+strategy and changes nothing here. Three paths:
 
 1. **Known identity** — seen this provider subject before, sign in. It deliberately does
    *not* re-check the provider's `email_verified` here; the link was established once, and
    re-deciding it every sign-in would lock someone out over a change at Google.
-2. **Known email, new identity** — link the two, **but only if our account's address is
-   confirmed**. If not, 409. This single check is what the whole email-verification task
-   existed to make possible: registering with someone else's address and waiting for them
-   to use Google is a known account-takeover path.
-3. **Unknown email** — create the account, with no password identity at all, and set
-   `email_verified_at` from the provider's claim. Nagging someone to confirm an address
-   Google just confirmed would be theatre, and leaving it null would trip the gate above if
-   they later link Apple.
+2. **Known email, new identity** — link the two, **but only if both sides prove the address
+   *now***. Ours: the account's address is confirmed, or registering with someone else's
+   address and waiting for them to use Google is a known account-takeover path — this is
+   what the whole email-verification task existed to make possible (`account_unconfirmed`).
+   Theirs: **the provider hosts the mailbox** (`emailHostedByProvider`; `link_required`
+   otherwise). Google's `email_verified` means Google confirmed the address *once, for that
+   Google account*, and it stays true after the mailbox changes hands — an ex-employee's
+   work address, a lapsed domain, a Google account registered against a third-party
+   address. Only for `@gmail.com`/`@googlemail.com` is it a statement about who holds the
+   mailbox today, so only those link automatically; everyone else signs in with the password
+   the account already has. Workspace domains are *not* trusted, though Google hosts them:
+   the organisation reassigns addresses, which is exactly how a claim goes stale. The
+   hosted check comes first and needs no lock. The account is re-read `FOR UPDATE` and
+   both facts — still this address, still confirmed — are checked again inside the lock: the
+   gate is a read followed by a write that trusts it, and `PATCH /user/:id` can change an
+   address and withdraw its verification in between. `findByEmail` only answers which row to
+   lock; nothing is decided from it.
+3. **Unknown email** — create the account, with no password identity at all. Confirmed
+   from the provider's claim **only where the provider hosts the mailbox**: nagging someone
+   to confirm a Gmail address Google just confirmed would be theatre. Anywhere else the
+   account starts unconfirmed and gets the same link a password signup does, sent after the
+   transaction commits. That costs nothing — unconfirmed accounts work normally — while
+   confirming from a stale claim would make the account one the gate above trusts.
 
 - **Matched on the provider's `sub`, never the email.** An address can move between Google
   accounts; the subject cannot, so matching on email would eventually hand one person's
@@ -376,10 +413,39 @@ unchanged, which is what that shape was for. Three paths:
 - **`emailVerified` is `=== true`, not truthy and not defaulted.** An absent or unexpected
   claim reads as *not verified* — failing closed costs a refused sign-in someone will
   report, while failing open reopens the takeover path.
+- **Which domains a provider hosts is the strategy's decision**
+  (`isGoogleHostedAddress` in `google.strategy.ts`), carried as a boolean on
+  `ExternalProfile`. The service reads the flag and never a domain, so Apple's strategy
+  sets it for its own relay addresses and nothing here changes.
+- **Every way out of the callback is a 302 to Pulse** (`OAuthCallbackFilter`). The callback
+  is the *browser* being redirected by Google, so no client code is waiting on the response:
+  a JSON 401 or 409 was a raw error page Pulse could do nothing with. A failure now
+  redirects to `APP_URL/auth/callback?error=<code>` and Pulse picks the words. The codes are
+  in `external-sign-in-error.ts`: `cancelled`, `provider_unverified`, `no_email`,
+  `account_unconfirmed`, `link_required`, `account_moved`, `failed`. The filter is
+  method-scoped and `@Catch()`es everything, because failures come from the guard (a Cancel
+  on the consent screen, a bad `state`) as well as the handler, and a route's filters see
+  its guards' exceptions. A Cancel reaches the guard as an ordinary 401 from passport, so
+  `?error=access_denied` on the request is what tells it apart. A refusal is not logged; a
+  non-HTTP error or a 5xx is, with its stack, since it leaves as the bare code `failed`.
+  The OAuth breadcrumb is cleared on a refusal too.
 - **The callback redirects with no access token in the URL.** Appending one as a query
   param or a fragment puts a live credential in browser history, the `Referer` header and
   anything logging in between. Only the httpOnly cookie crosses; the client then calls
   `POST /auth/refresh`, which it already does on every page load.
+- **The refresh cookie's `Path` comes from the request that *started* the sign-in**, not
+  from the callback (`OAUTH_REFRESH_PATH_COOKIE` in `auth/cookies.ts`). For a password
+  sign-in the request path *is* the client's choice, so reading it answers the question. A
+  callback's path is `GOOGLE_CALLBACK_URL` — server configuration pinned in Google's console
+  — and says nothing about which base the client calls: with the documented callback under
+  `/api/v1`, the deployed Pulse refreshing at `/api/auth/refresh` was sent no cookie at all,
+  so a sign-in that worked read as a dead session on the very next page load. So
+  `GoogleAuthGuard` records the base on the way past the start route — the only place it is
+  visible, since the strategy redirects from inside `canActivate` and that handler never
+  runs — and the callback reads it back, validated against the two paths the server actually
+  issues. It is cleared once used. `GOOGLE_CALLBACK_URL` is therefore free to use either
+  prefix, which it has to be: one end is pinned in a console and the other moves when Pulse
+  is redeployed.
 - **The `state` parameter is checked, and kept in a cookie** (`auth/oauth-state.store.ts`).
   Without it the callback accepts any authorization code anyone presents, so a crafted
   callback URL completes the *attacker's* sign-in in a victim's browser and everything the
@@ -411,77 +477,36 @@ unchanged, which is what that shape was for. Three paths:
 - `GoogleAuthGuard` is a named class rather than `AuthGuard('google')` inline, because that
   call returns a new class each time and leaves nothing for `overrideGuard()` to target.
 
-## Sign in with Apple
+## Apple sign-in
 
-Reuses every decision above: `ExternalIdentityService` is untouched apart from the private
-relay rule, so Apple is a strategy, a guard, a controller and a dynamic module. Four things
-about Apple differ from Google, and each one is a trap.
+The same shape as Google — `AppleAuthModule`, a named guard, a strategy that fills in an
+`ExternalProfile`, the same `ExternalIdentityService` gate and the same
+`OAuthCallbackFilter` — with four differences, each of them a trap:
 
-- **The callback is a `POST`.** Apple uses `response_mode=form_post`, so it submits a form
-  to the redirect URI instead of redirecting with a query string. A `GET` route there never
-  fires, and the symptom is a sign-in that dead-ends with nothing in any log.
-- **There is no `APPLE_CLIENT_SECRET`.** Apple's client secret is itself a JWT, signed
-  ES256 with the `.p8` key and valid at most six months; `passport-apple` mints one per
-  token exchange from `APPLE_PRIVATE_KEY`. A pasted secret would expire silently, so the
-  key is the config and the secret is derived.
-- **The `user` form field gives the name, and nothing identity rests on.** Apple sends it
-  exactly once, on the first authorization, with a name and an email in it — but it arrives
-  in the body the *browser* POSTs to a public callback, so it is as forgeable as any form
-  value. Reading the email from there would let anyone replay a callback with
-  `user={"email":"victim@example.com"}` attached and have it treated as an address Apple
-  vouched for, which is precisely what `ExternalIdentityService`'s linking gate trusts. So
-  the email and `email_verified` come from the id_token only, and the field is read for the
-  display name. A malformed one is ignored rather than failing the sign-in.
-  `AppleAuthGuard` drops it before passport sees it, because `passport-apple`'s
-  `authenticate` runs a bare `JSON.parse(req.body.user)` — unguarded, `user=%7B` is a 500
-  and a logged stack for a request that is merely malformed.
-- **The `state` parameter needs *two* changes to work** (`auth/oauth-state.store.ts`). The
-  cookie is `SameSite=None; Secure` rather than Google's `Lax`, because a Lax cookie is not
-  sent on a cross-site POST at all and Apple's callback is one — with `Lax` every sign-in
-  fails for a missing cookie. And `authorizationParams` is overridden to **delete** the
-  `state` passport-apple sets for itself: passport-oauth2 reads `options.state` before it
-  reaches the store, and a non-empty string there means "the caller manages state", so it
-  skips both `store()` and `verify()`. The parameter would round-trip and be checked
-  against nothing, which is the same as having none.
-- **The verify callback must take six arguments.** passport-oauth2 reads `verify.length`:
-  6 gets `(req, accessToken, refreshToken, params, profile, verified)`, anything else gets
-  the five-argument form with `params` dropped — and `params` is the slot passport-apple
-  puts the **id_token** in. At 5, `idToken` silently receives the (always empty) profile
-  and every sign-in fails with "no usable identity". Hence
-  `PassportStrategy(Strategy, 'apple', 6)`, the unused `profile` parameter on `validate`,
-  and a test that pins the arity.
-- **`email_verified` and `is_private_email` are the *strings* `"true"`/`"false"`**, not
-  Google's JSON booleans. `isTrue()` accepts either spelling of yes and nothing else, so an
-  absent or unexpected claim still fails closed.
+- **The callback is a POST.** Apple uses `response_mode=form_post`. So the state cookie and
+  the refresh-path note are `SameSite=None; Secure` (a Lax cookie is not sent on a
+  cross-site POST), and `authorizationParams` deletes the `state` passport-apple sets for
+  itself, or passport-oauth2 skips the state store entirely.
+- **There is no `APPLE_CLIENT_SECRET`.** Apple's secret is an ES256 JWT that expires within
+  six months; passport-apple signs one per token exchange from `APPLE_PRIVATE_KEY`.
+- **Identity comes from the id_token alone** — the one from Apple's token endpoint. The
+  `user` form field (name, and email on a first authorization) is part of the body the
+  browser posts, so it is forgeable; only the display name is read from it. The verify
+  callback must have **six** parameters, or passport-oauth2 drops the slot the id_token is in.
+- **`emailHostedByProvider` is true only for `icloud.com`, `me.com`, `mac.com`.** A
+  private-relay address (`@privaterelay.appleid.com`) is not the person's own, so it never
+  links onto an existing account — the match is refused with `link_required`. A relay
+  account we created signs back in through its `sub`, like any other.
 
-**Private relay addresses** are the one change to the shared service. With "Hide My Email",
-Apple sends `…@privaterelay.appleid.com` instead of the person's address — stable for one
-(Apple ID, Services ID) pair, which makes signing back in on it safe, but it is *not* the
-person's own address and so proves nothing about who owns an account sitting on it. So
-`ExternalProfile.emailIsProxied` (set from the claim **or** the relay domain, whichever
-says yes) refuses to link onto an account that has a `PASSWORD` identity — a 409 telling
-them to sign in with the password. Linking onto an account we created from that same relay
-earlier is still fine; it has no password.
+Two things passport gets wrong about Apple's callback are handled in `AppleAuthGuard`:
+Apple **posts** `error=user_cancelled_authorize` on a Cancel, and passport-oauth2 reads
+`error` from the query only (passport-apple's copy into `req.query` is a no-op under
+Express 5), so unhandled a Cancel would start a fresh authorization; the guard refuses it
+as `cancelled` instead. And passport-apple runs a bare `JSON.parse` on the `user` field, so
+the guard drops an unparseable one first.
 
-The id_token is **decoded, not signature-verified**, and that is deliberate.
-`passport-apple` hands over the id_token from Apple's *token endpoint* — server-to-server
-over TLS, authenticated with the signed client secret — and OIDC Core only requires
-verifying one received through the browser. That other id_token, the one in the form body,
-is never read. What the strategy does check is what misconfiguration actually gets wrong:
-`iss` is Apple, `aud` contains our Services ID, `exp` is in the future, and there is a
-`sub`. Decoding goes through `JwtService` rather than `jsonwebtoken` directly, so there is
-no second copy of the same library in `package.json` to keep in step.
-
-**`APPLE_CLIENT_ID` is the Services ID, not the App ID.** They look alike and only one of
-them works; the wrong one answers `invalid_client` at the token exchange.
-
-Like `GoogleAuthModule`, `AppleAuthModule` is dynamic and registers nothing unless all four
-of `APPLE_CLIENT_ID`/`TEAM_ID`/`KEY_ID`/`PRIVATE_KEY` are set — `passport-apple` cannot be
-constructed without a key, so it has to be decided before anything is instantiated. It is
-registered from `AppModule` and imports `AuthModule` for `ExternalIdentityService`, and it
-calls `loadDotEnvOnce()` first, both for the reasons set out under Google sign-in. It also
-imports `JwtModule.register({})` with no secret on purpose: decoding needs none, and giving
-it one would imply this module verifies something it does not.
+**Never run against Apple.** #29 is blocked on a paid Apple Developer account; no live flow,
+real id_token or token exchange has been executed.
 
 ## Email verification
 
@@ -496,7 +521,14 @@ linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
   `PATCH /user/:id` — would confirm the **new** address, which nobody proved. That is the
   same bypass `UserService.update` clears `email_verified_at` to close, approached from the
   other side, so redemption requires the account to still have `email_verification_tokens.email`
-  (compared case-insensitively). A mismatch is the same generic 400 as everything else.
+  (compared case-insensitively, by `auth/email-address.ts`). A mismatch is the same generic
+  400 as everything else.
+- **And that comparison holds the row while it decides** — the account is re-read
+  `FOR UPDATE` inside the transaction. The check is a read of the address followed by a
+  write that trusts it, and `PATCH /user/:id` commits a new address in its own transaction:
+  unlocked, the interleaving is read old address → admin commits new one → confirm, and the
+  account ends up verified for an address nobody proved. Which is the bypass the comparison
+  was added to close, arrived at from a third side.
 - **Redeeming and confirming are one transaction, and the claim is conditional.**
   `used_at IS NULL` is part of the `UPDATE`, so of two clicks arriving together exactly one
   updates a row — checking `usedAt` in JavaScript first would let both through. And a
@@ -511,6 +543,23 @@ linked by matching one. Pulse reads `emailVerified` off `/profiles/me` and nags.
   answers identically whether the address is unknown, pending or already confirmed. Same
   reasoning as signin's generic 401: an honest answer turns a public route into a list of
   who has registered.
+- **`resend-verification` answers before it does the work**, because identical bodies were
+  not enough. Only a pending account did a token write and an HTTP round trip to Resend, so
+  the response took measurably longer for one — and the route answered "does this address
+  have an unconfirmed account here?" in its timing instead of its text. So the request is
+  queued unconditionally and eligibility is decided off the request path. The strict rate
+  limit is what keeps that queue bounded, which is why it needs no worker and no backing
+  store; **`beforeApplicationShutdown` drains it**, so a SIGTERM does not lose a link
+  mid-send. That phase, not `onApplicationShutdown`: TypeORM destroys the connection pool
+  in the latter too, and nothing orders two providers inside one phase, so draining there
+  races the teardown and an accepted delivery can lose its connection while writing its
+  token row. The earlier phase still has the pool open — and still has the HTTP server
+  listening, which is why a flag goes up first and work arriving mid-drain is dropped
+  rather than queued for nothing to wait for. The response is unchanged either way, so the
+  route stays as timing-blind as it was.
+  `EmailVerificationService.settled()` exists for the tests, which have to wait for work the
+  request is specified not to wait for — a timeout there would be a flaky test dressed up as
+  a passing one.
 - **Changing an email clears `email_verified_at`** (`UserService.update`). Without it the
   whole thing is bypassable — confirm an address you own, then change it to the one you
   want, and the account reads as verified for an address nobody proved. That is the exact
@@ -581,18 +630,12 @@ purpose: signup is public, so a settable role would let anyone mint an admin, an
 `forbidNonWhitelisted` turns a client-sent `role` into a 400. It comes from the column
 default; promoting is out of band, via `pnpm set-role`.
 
-`auth_identities`: `id` · `user_id` FK→users (CASCADE) · `provider` enum (`PASSWORD`,
-`GOOGLE`, `APPLE`) ·
+`auth_identities`: `id` · `user_id` FK→users (CASCADE) · `provider` enum (`PASSWORD`) ·
 `provider_user_id` varchar(255) (null for password) · `password_hash` varchar(255) (null for
 every external provider) · `created_at`. Unique on `(user_id, provider)` — you cannot have
 two passwords — and on `(provider, provider_user_id)`, so two users cannot claim one Google
 account. The second index tolerates every password row sharing a NULL `provider_user_id`
 because **MySQL counts NULLs in a unique index as distinct from each other**.
-
-A new provider is a value appended to the **end** of that enum, which is metadata-only in
-MySQL. The `down()` of such a migration refuses to narrow the enum while rows use the value,
-because MySQL would truncate them to `''` rather than fail — and an Apple account reached
-through a private relay address has no password to fall back on.
 
 `email_verification_tokens`: `id` · `user_id` FK→users (CASCADE) · `token_hash` varchar(64)
 unique · `email` varchar(100) · `expires_at` · `used_at` (null) · `created_at`. One row per
@@ -647,13 +690,35 @@ second copy of the SQL, so there is one definition of the move; it is safe to ru
 finds nothing to do on a database that was migrated properly. Production needs none of this
 — `migrationsRun: true` applies the same migration at boot and records it.
 
-**That migration is written to be resumable**, which is not optional on MySQL: DDL commits as
-it goes, so a `CREATE TABLE` is not undone by a later failure whatever transaction the runner
-thinks it holds. Interrupted halfway, a retry would otherwise die on `table already exists`
-with the hashes still in a column the entity no longer maps. The table is created only if
-absent, the FK added only if absent, the backfill skips users that already have an identity,
-and whether `users.password_hash` still exists is what tells it how far the last attempt got.
-The expensive half — copying hashes — is never repeated.
+**And the step is enforced, not asked for** (`config/legacy-password-column.ts`). A
+documented manual step is not a safeguard when forgetting it destroys data silently, so the
+boot refuses while `users.password_hash` is still there, naming the command. Making that
+possible is why `TypeOrmModule.forRootAsync` has a `dataSourceFactory`
+(`config/data-source-factory.ts`): Nest's default one is
+`new DataSource(options).initialize()`, and `initialize()` is *where* `synchronize` rewrites
+the schema, so there is nowhere to stand between connecting and the rewrite. The factory
+connects with `synchronize` off, checks, and only then asks for the rewrite. Production
+passes it with the column already dropped, because `migrationsRun` applies the migration
+inside that same `initialize()`.
+
+**Anything that fails after `initialize()` destroys the pool before the error leaves the
+factory.** `TypeOrmModule` *retries* a failing `dataSourceFactory` — ten attempts by
+default — so a throw that walked out holding an open pool would leak one per attempt, each
+with its own connections, against a database the app has already refused to serve. The
+destroy's own failure is swallowed: the refusal names the command that fixes the database,
+and replacing it with "could not close the pool" would hide the only message worth reading.
+
+**Both migrations are written to be resumable**, which is not optional on MySQL: DDL commits
+as it goes, so a `CREATE TABLE` is not undone by a later failure whatever transaction the
+runner thinks it holds. Interrupted halfway, a retry would otherwise die on `table already
+exists` — and since the migration never recorded itself, every later boot dies the same way.
+In `AuthIdentities` the table is created only if absent, the FK added only if absent, the
+backfill skips users that already have an identity, and whether `users.password_hash` still
+exists is what tells it how far the last attempt got; the expensive half — copying hashes —
+is never repeated. `EmailVerification` is the same shape for a change that carries no data:
+the column is added only if absent, the table is `IF NOT EXISTS`, and the FK is checked
+first. Each has its own copy of the `hasColumn` helper on purpose — a migration is a record
+of what was run, so it must not change meaning because something shared was edited.
 
 5. **Credentials live in `auth_identities`**, with password as one provider among several.
    Not a nullable `password_hash` on `users`: that makes "has no password" and "row not
@@ -670,8 +735,9 @@ Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NA
 `JWT_SECRET` (≥32) `JWT_EXPIRES_IN` · `JWT_REFRESH_SECRET` (≥32, **different**)
 `JWT_REFRESH_EXPIRES_IN` · `CORS_ORIGIN` (comma-separated; `credentials: true` forbids `*`)
 · optional `CLIENT_DIST`, `TRUST_PROXY`, `RESEND_API_KEY`, `MAIL_FROM`, `APP_URL`,
-`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`, `APPLE_CLIENT_ID`,
-`APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY`, `APPLE_CALLBACK_URL`.
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`, `APPLE_CLIENT_ID`
+(the **Services ID**), `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY` (the `.p8`
+contents, not a path), `APPLE_CALLBACK_URL`.
 
 - The `DB_` prefix exists because `@nestjs/config` does **not** override variables already
   present in the environment, so an unprefixed name could lose to the OS or CI.
@@ -708,11 +774,8 @@ Keys: `NODE_ENV` · `PORT` · `DB_HOST` `DB_PORT` `DB_USER` `DB_PASSWORD` `DB_NA
   production and two in development — deriving it would work in exactly one environment.
   It must also match an authorised redirect URI in the Google console character for
   character, or Google answers `redirect_uri_mismatch`.
-- The five `APPLE_*` keys work the same way, keyed off `APPLE_CLIENT_ID`: set it and the
-  other four become required, so a half-configured Apple fails the boot naming the missing
-  key instead of registering a route that 500s. `APPLE_PRIVATE_KEY` holds the **contents**
-  of the `.p8`, not a path — a path inside a container is one more thing to mount correctly,
-  and the key is a secret like any other. Newlines go in as `\n` inside a quoted value.
+- The five `APPLE_*` keys work the same way, keyed on `APPLE_CLIENT_ID`; Apple requires an
+  HTTPS callback and refuses localhost.
 
 ## Errors
 
@@ -758,10 +821,8 @@ strings.
 Phases 0–5 of `LEARNING-PLAN.md` are done: CRUD, validation, validated env, real tests, and
 auth — signup/signin/signout with rotating refresh tokens, revocation and reuse detection.
 Profiles, collections and beats are in with ownership checks throughout. Every route is
-versioned under `/api/v1`, and signup confirms the address by mail. Credentials live in
-`auth_identities`, one row per provider, with Google and Apple sign-in on top of it —
-both unregistered, and their routes a 404, unless their keys are set.
-**Current totals: `pnpm test` 231 unit, `pnpm test:e2e` 69 e2e.** Neither suite needs a live
+versioned under `/api/v1`, and signup confirms the address by mail.
+**Current totals: `pnpm test` 237 unit, `pnpm test:e2e` 67 e2e.** Neither suite needs a live
 MySQL.
 
 The frontend is a live consumer: Pulse saves a beat with `POST /beats` and updates it with
@@ -772,12 +833,45 @@ database backups. `DEPLOY.md` is the runbook. Deliberately **one app replica** �
 `migrationsRun` at boot and in-memory rate-limit
 counters both assume a single instance.
 
-Not done, and the obvious next step: automated deploys.
+Not done: Apple sign-in is built but never run against Apple — blocked on a paid Apple
+Developer account (#29).
 
 **CI** (`.github/workflows/ci.yml`) runs on every PR and every push to `main`: install,
 `lint:check`, `typecheck`, both suites, `build`. No MySQL, no `.env`. It must stay
 `lint:check`, not `lint` — `--fix` would rewrite violations in the runner and go green on
 unformatted code.
+
+**Deploys are automated** (`.github/workflows/deploy.yml`). A merge to `main` whose CI went
+green builds the image, pushes it to `ghcr.io/adisabag5/sequencer-server` tagged both `prod`
+and the commit SHA, and then waits: the `deploy` job targets the `production` GitHub
+Environment, which has a required reviewer. On approval it SSHes in, resets the checkout to
+that SHA, pins the image **by digest**, `docker compose pull && up -d`, checks that the
+container really is running that digest, and polls `/api/health` — failing the job if the
+server never answers. The box builds nothing.
+
+- It is a **separate workflow on `workflow_run`**, not a job in `ci.yml`, so an approval
+  that takes a day does not hold a CI run open.
+- In a `workflow_run` context **`github.sha` is the default branch's tip**, not the commit
+  that triggered CI. The image tag comes from `github.event.workflow_run.head_sha`; the
+  wrong one mislabels the image the moment two merges land together.
+- The approval gate exists because `migrationsRun: true` makes every deploy an unattended
+  schema change, and `prod` moving is what a rollback has to undo — hence the SHA tag, and
+  `image: ${APP_IMAGE:-…:prod}` in Compose so a whole reference can be pinned.
+- **It deploys the digest, not the `prod` tag.** A tag is a mutable pointer, so `prod` can
+  move between the approval and the pull — two deploys approved out of order is enough —
+  and the box would start an image nobody approved while the run reports the commit it
+  meant to ship. The digest comes from `docker/build-push-action`'s own `digest` output,
+  the deploy refuses to run without one, and after `up -d` it inspects the container's
+  repository digests and fails if ours is not among them.
+- **It refuses to go backwards.** `workflow_run` fires whenever a CI run finishes and runs
+  finish out of order, so a slow run on an older commit can land after a newer one is live
+  — and roll production back, migrations and all. The box keeps the live commit in
+  `.deployed-revision`, and a candidate that is an ancestor of it fails. The comparison is
+  made on the box while holding `flock` on `.deploy.lock`, because anywhere earlier the
+  answer is stale by the time it is used, and the workflow's concurrency group knows
+  nothing about a deploy run by hand.
+- Watchtower was considered and **not** taken: unattended restarts, therefore unattended
+  migrations, with no record of what changed.
 
 ## How work arrives
 

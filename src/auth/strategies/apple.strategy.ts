@@ -44,6 +44,18 @@ const APPLE_ISSUER = 'https://appleid.apple.com';
 export const APPLE_PRIVATE_RELAY_DOMAIN = '@privaterelay.appleid.com';
 
 /**
+ * The mail domains Apple itself hosts and does not reissue — the iCloud
+ * equivalent of Google's gmail.com. Deliberately not the relay domain.
+ */
+const APPLE_HOSTED_DOMAINS = new Set(['icloud.com', 'me.com', 'mac.com']);
+
+export function isAppleHostedAddress(email: string): boolean {
+  const at = email.lastIndexOf('@');
+
+  return at > 0 && APPLE_HOSTED_DOMAINS.has(email.slice(at + 1).toLowerCase());
+}
+
+/**
  * Sign in with Apple.
  *
  * Three things differ from Google, and each one is a trap:
@@ -179,9 +191,12 @@ export class AppleStrategy extends PassportStrategy(Strategy, 'apple', 6) {
       // Google's JSON booleans. Both spellings of yes are accepted and nothing
       // else is, so an absent claim still reads as not verified.
       emailVerified: isTrue(claims.email_verified),
-      emailIsProxied:
-        isTrue(claims.is_private_email) ||
-        (email?.endsWith(APPLE_PRIVATE_RELAY_DOMAIN) ?? false),
+      // Whether Apple's word says who holds this mailbox *now* — see
+      // ExternalProfile.emailHostedByProvider. Only Apple's own mail domains
+      // qualify. A private-relay address does not: it is not the person's own
+      // address, so it proves nothing about who owns an account that happens to
+      // sit on it, and any match on one is refused rather than linked.
+      emailHostedByProvider: email !== null && isAppleHostedAddress(email),
       displayName: this.displayName(req),
     };
   }

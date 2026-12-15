@@ -1,20 +1,25 @@
-import { Controller, Get, Req, Res, UseGuards } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import {
-  ApiConflictResponse,
-  ApiExcludeEndpoint,
-  ApiOperation,
-  ApiTags,
-  ApiUnauthorizedResponse,
-} from '@nestjs/swagger';
+  Controller,
+  Get,
+  Req,
+  Res,
+  UseFilters,
+  UseGuards,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { ApiExcludeEndpoint, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { Public } from './decorators/public.decorator';
 import { GoogleAuthGuard } from './guards/google-auth.guard';
-import { sendRefreshCookie } from './cookies';
+import { sendCallbackRefreshCookie } from './cookies';
 import {
   ExternalIdentityService,
   ExternalProfile,
 } from './external-identity.service';
+import {
+  clientCallbackUrl,
+  OAuthCallbackFilter,
+} from './oauth-callback.filter';
 
 interface GoogleCallbackRequest extends Request {
   /** What GoogleStrategy.validate() returned. */
@@ -48,17 +53,15 @@ export class GoogleAuthController {
   @Get()
   start(): void {}
 
+  /**
+   * Always a 302 back to the client: to `/auth/callback` on success, and to
+   * `/auth/callback?error=<code>` on every refusal and failure — see
+   * OAuthCallbackFilter for why a JSON error is no answer here.
+   */
   @Public()
   @UseGuards(GoogleAuthGuard)
+  @UseFilters(OAuthCallbackFilter)
   @ApiExcludeEndpoint()
-  @ApiUnauthorizedResponse({
-    description: "The Google account's own email address is not confirmed.",
-  })
-  @ApiConflictResponse({
-    description:
-      'An account exists for that address and has not confirmed it. Linking ' +
-      'would be an account takeover, so it is refused.',
-  })
   @Get('callback')
   async callback(
     @Req() req: GoogleCallbackRequest,
@@ -66,7 +69,10 @@ export class GoogleAuthController {
   ): Promise<void> {
     const session = await this.externalIdentity.signIn(req.user);
 
-    sendRefreshCookie(req, res, this.config, session);
+    // Not sendRefreshCookie: the cookie's Path has to match the base the
+    // client calls, and a callback's own path is set in Google's console. See
+    // OAUTH_REFRESH_PATH_COOKIE in cookies.ts.
+    sendCallbackRefreshCookie(req, res, this.config, session);
 
     // Redirect with the refresh cookie and *no access token in the URL*.
     //
@@ -76,10 +82,6 @@ export class GoogleAuthController {
     // page and calls POST /auth/refresh, which it already does on every page
     // load: the httpOnly cookie is the only thing that crossed the boundary,
     // and the access token is minted where it always is.
-    res.redirect(`${this.appUrl()}/auth/callback`);
-  }
-
-  private appUrl(): string {
-    return (this.config.get<string>('APP_URL') ?? '').replace(/\/+$/, '');
+    res.redirect(clientCallbackUrl(this.config));
   }
 }

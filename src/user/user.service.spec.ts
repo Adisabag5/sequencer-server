@@ -20,7 +20,14 @@ describe('UserService', () => {
     delete: jest.Mock;
   };
 
-  let manager: { create: jest.Mock; save: jest.Mock; upsert: jest.Mock };
+  let manager: {
+    create: jest.Mock;
+    save: jest.Mock;
+    upsert: jest.Mock;
+    findOne: jest.Mock;
+    findOneBy: jest.Mock;
+    update: jest.Mock;
+  };
   let profileService: { createForUser: jest.Mock };
   let identityRepo: {
     findOneBy: jest.Mock;
@@ -32,6 +39,8 @@ describe('UserService', () => {
   let saved: unknown[];
   /** Every upserted identity, in order. */
   let upserted: Record<string, unknown>[];
+  /** Every manager.update(User, ...), as [criteria, values]. */
+  let userUpdates: Record<string, unknown>[][];
 
   const existingUser = (): User =>
     Object.assign(new User(), {
@@ -65,6 +74,7 @@ describe('UserService', () => {
 
     saved = [];
     upserted = [];
+    userUpdates = [];
     manager = {
       create: jest.fn(
         (entity: unknown, dto: Record<string, unknown>): unknown =>
@@ -84,6 +94,18 @@ describe('UserService', () => {
       upsert: jest.fn((entity: unknown, values: Record<string, unknown>) => {
         upserted.push(values);
         return Promise.resolve({ identifiers: [], generatedMaps: [], raw: {} });
+      }),
+      // The admin edit reads and writes entirely through the transaction's
+      // manager now, so the fakes for those live here rather than on the
+      // repository.
+      findOne: jest.fn(),
+      findOneBy: jest.fn().mockResolvedValue(null),
+      update: jest.fn((entity: unknown, criteria: unknown, values: unknown) => {
+        userUpdates.push([
+          criteria as Record<string, unknown>,
+          values as Record<string, unknown>,
+        ]);
+        return Promise.resolve({ affected: 1, generatedMaps: [], raw: {} });
       }),
     };
     identityRepo = {
@@ -217,26 +239,43 @@ describe('UserService', () => {
 
   describe('update', () => {
     it('throws 404 when the user is missing', async () => {
-      repo.findOneBy.mockResolvedValue(null);
+      manager.findOne.mockResolvedValue(null);
 
       await expect(
         service.update('999', { email: 'whatever@example.com' }),
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
+    it('reads the account FOR UPDATE, inside the transaction', async () => {
+      manager.findOne.mockResolvedValue(existingUser());
+
+      await service.update('1', { email: 'new@example.com' });
+
+      // The lock is what makes the clear below safe. Decided from an unlocked
+      // read, a verification committing between the read and the write
+      // survives onto the new address — see the method's comment.
+      expect(manager.findOne).toHaveBeenCalledWith(User, {
+        where: { id: '1' },
+        lock: { mode: 'pessimistic_write' },
+      });
+      expect(repo.findOneBy).not.toHaveBeenCalled();
+    });
+
     it('throws 409 when the new email belongs to someone else', async () => {
-      repo.findOneBy
-        .mockResolvedValueOnce(existingUser())
-        .mockResolvedValueOnce(Object.assign(new User(), { id: '2' }));
+      manager.findOne.mockResolvedValue(existingUser());
+      manager.findOneBy.mockResolvedValue(
+        Object.assign(new User(), { id: '2' }),
+      );
 
       await expect(
         service.update('1', { email: 'someone-else@example.com' }),
       ).rejects.toBeInstanceOf(ConflictException);
+      expect(manager.update).not.toHaveBeenCalled();
       expect(repo.save).not.toHaveBeenCalled();
     });
 
     it('writes a new password hash, never the password', async () => {
-      repo.findOneBy.mockResolvedValue(existingUser());
+      manager.findOne.mockResolvedValue(existingUser());
       identityRepo.findOneBy.mockResolvedValue(passwordIdentity());
 
       await service.update('1', { password: 'brand-new-pass' });
@@ -249,7 +288,7 @@ describe('UserService', () => {
     });
 
     it('writes the identity through ONE upsert, whether or not it exists', async () => {
-      repo.findOneBy.mockResolvedValue(existingUser());
+      manager.findOne.mockResolvedValue(existingUser());
       // No row, which used to mean a separate INSERT path. Two of those
       // racing both saw nothing and both inserted, and the loser got a
       // duplicate-key 500 instead of a password change.
@@ -274,9 +313,7 @@ describe('UserService', () => {
     });
 
     it('changes the address and the password in one transaction', async () => {
-      repo.findOneBy
-        .mockResolvedValueOnce(existingUser())
-        .mockResolvedValueOnce(null);
+      manager.findOne.mockResolvedValue(existingUser());
 
       await service.update('1', {
         email: 'new@example.com',
@@ -286,21 +323,51 @@ describe('UserService', () => {
       // Both writes go through the transaction's manager. Separately, a failed
       // password write left the address changed and its verification cleared
       // on a request that reported failure.
-      expect(manager.save).toHaveBeenCalledTimes(1);
+      expect(manager.update).toHaveBeenCalledTimes(1);
       expect(manager.upsert).toHaveBeenCalledTimes(1);
       expect(repo.save).not.toHaveBeenCalled();
+      expect(manager.save).not.toHaveBeenCalled();
     });
 
-    it('clears email_verified_at when the address changes', async () => {
+    it('writes the new address and the cleared timestamp as one statement', async () => {
       const user = Object.assign(existingUser(), {
         emailVerifiedAt: new Date(),
       });
-      repo.findOneBy.mockResolvedValueOnce(user).mockResolvedValueOnce(null);
+      manager.findOne.mockResolvedValue(user);
 
       await service.update('1', { email: 'moved@example.com' });
 
-      expect(user.email).toBe('moved@example.com');
-      expect(user.emailVerifiedAt).toBeNull();
+      // Named columns, not a diff against the copy that was read. A diffed
+      // save writes only what it saw change, so an `email_verified_at` set by
+      // a redemption committing mid-request would simply not be in the
+      // UPDATE — and would survive onto an address nobody proved.
+      expect(userUpdates).toEqual([
+        [{ id: '1' }, { email: 'moved@example.com', emailVerifiedAt: null }],
+      ]);
+    });
+
+    it('clears email_verified_at on the entity it hands back too', async () => {
+      const user = Object.assign(existingUser(), {
+        emailVerifiedAt: new Date(),
+      });
+      manager.findOne.mockResolvedValue(user);
+
+      const updated = await service.update('1', { email: 'moved@example.com' });
+
+      expect(updated.email).toBe('moved@example.com');
+      expect(updated.emailVerifiedAt).toBeNull();
+    });
+
+    it('touches neither column when the address is unchanged', async () => {
+      const user = Object.assign(existingUser(), {
+        emailVerifiedAt: new Date(),
+      });
+      manager.findOne.mockResolvedValue(user);
+
+      await service.update('1', { email: user.email });
+
+      expect(manager.update).not.toHaveBeenCalled();
+      expect(user.emailVerifiedAt).not.toBeNull();
     });
   });
 

@@ -55,5 +55,12 @@ pids
 # Diagnostic reports (https://nodejs.org/api/report.html)
 report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
+# Written on the deployment box by .github/workflows/deploy.yml: the commit that
+# is live, the deploy lock, and the temp file used to rewrite .env. They belong
+# to that checkout, not to the repository.
+.deployed-revision
+.deploy.lock
+.env.deploy-tmp
+
 # CLAUDE
 LEARNING-PLAN.md

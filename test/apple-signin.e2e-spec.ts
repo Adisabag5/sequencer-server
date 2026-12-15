@@ -82,9 +82,9 @@ describe('Apple sign-in (e2e)', () => {
     appleProfile = {
       provider: AuthProvider.APPLE,
       providerUserId: 'apple-sub-123',
-      email: 'adi@example.com',
+      email: 'adi@icloud.com',
       emailVerified: true,
-      emailIsProxied: false,
+      emailHostedByProvider: true,
       displayName: 'Adi Sabag',
     };
 
@@ -164,6 +164,13 @@ describe('Apple sign-in (e2e)', () => {
     };
 
     const manager = {
+      // The locked re-read the gate decides from, as in the Google suite.
+      findOne: (entity: unknown, { where }: { where: Partial<User> }) =>
+        Promise.resolve(
+          entity === User
+            ? (users.find((u) => match(u, where)) ?? null)
+            : (profiles.find((row) => match(row, where)) ?? null),
+        ),
       findOneBy: (_entity: unknown, where: Partial<Profile>) =>
         Promise.resolve(profiles.find((p) => match(p, where)) ?? null),
       create: (entity: unknown, dto: Record<string, unknown>) => {
@@ -260,6 +267,11 @@ describe('Apple sign-in (e2e)', () => {
 
   const callback = () => request(app.getHttpServer()).post(CALLBACK);
 
+  const CLIENT_CALLBACK = 'https://pulse.example.com/auth/callback';
+
+  const refusedWith = (response: request.Response, code: string) =>
+    expect(response.headers.location).toBe(`${CLIENT_CALLBACK}?error=${code}`);
+
   const cookiesFrom = (res: request.Response): string[] => {
     const header = res.headers['set-cookie'];
     return Array.isArray(header) ? header : header ? [header] : [];
@@ -281,7 +293,7 @@ describe('Apple sign-in (e2e)', () => {
         'https://pulse.example.com/auth/callback',
       );
       expect(users).toHaveLength(1);
-      expect(users[0].email).toBe('adi@example.com');
+      expect(users[0].email).toBe('adi@icloud.com');
     });
 
     it('sets the refresh cookie and NO access token in the URL', async () => {
@@ -309,10 +321,23 @@ describe('Apple sign-in (e2e)', () => {
       });
     });
 
-    it('is already confirmed, because Apple confirmed it', async () => {
+    it('is already confirmed on an iCloud address, which Apple hosts', async () => {
       await callback().expect(302);
 
       expect(users[0].emailVerifiedAt).toBeInstanceOf(Date);
+    });
+
+    it('is NOT confirmed on an address Apple does not host', async () => {
+      // Apple confirmed it once; that says nothing about who holds it today.
+      appleProfile = {
+        ...appleProfile,
+        email: 'adi@example.com',
+        emailHostedByProvider: false,
+      };
+
+      await callback().expect(302);
+
+      expect(users[0].emailVerifiedAt).toBeNull();
     });
 
     it('signs the same person back in without a second account', async () => {
@@ -335,7 +360,9 @@ describe('Apple sign-in (e2e)', () => {
       appleProfile = {
         ...appleProfile,
         email: RELAY_EMAIL,
-        emailIsProxied: true,
+        // What AppleStrategy says for a relay address: Apple's word for it
+        // proves nothing about who owns an account sitting on it.
+        emailHostedByProvider: false,
       };
     });
 
@@ -360,11 +387,9 @@ describe('Apple sign-in (e2e)', () => {
       await signupWith(RELAY_EMAIL);
       users[0].emailVerifiedAt = new Date();
 
-      const response = await callback().expect(409);
+      const response = await callback().expect(302);
 
-      expect((response.body as { message: string }).message).toContain(
-        'private relay address cannot be linked',
-      );
+      refusedWith(response, 'link_required');
       expect(
         identities.filter((i) => i.provider === AuthProvider.APPLE),
       ).toHaveLength(0);
@@ -378,22 +403,37 @@ describe('Apple sign-in (e2e)', () => {
         .send({ email, password: 'password123' })
         .expect(201);
 
-    it('409s when that account has NOT confirmed its address', async () => {
-      await signupWith('adi@example.com');
+    it('refuses when that account has NOT confirmed its address', async () => {
+      await signupWith('adi@icloud.com');
 
-      const response = await callback().expect(409);
+      const response = await callback().expect(302);
 
-      expect((response.body as { message: string }).message).toContain(
-        'has not been confirmed',
-      );
+      refusedWith(response, 'account_unconfirmed');
       expect(
         identities.filter((i) => i.provider === AuthProvider.APPLE),
       ).toHaveLength(0);
       expect(users).toHaveLength(1);
     });
 
-    it('links when that account HAS confirmed its address', async () => {
+    it('refuses when Apple does not host the address', async () => {
+      appleProfile = {
+        ...appleProfile,
+        email: 'adi@example.com',
+        emailHostedByProvider: false,
+      };
       await signupWith('adi@example.com');
+      users[0].emailVerifiedAt = new Date();
+
+      const response = await callback().expect(302);
+
+      refusedWith(response, 'link_required');
+      expect(
+        identities.filter((i) => i.provider === AuthProvider.APPLE),
+      ).toHaveLength(0);
+    });
+
+    it('links when that account HAS confirmed its address', async () => {
+      await signupWith('adi@icloud.com');
       users[0].emailVerifiedAt = new Date();
 
       await callback().expect(302);
@@ -409,18 +449,18 @@ describe('Apple sign-in (e2e)', () => {
   });
 
   describe("Apple's own claim", () => {
-    it('401s when Apple says the address is unverified', async () => {
+    it('refuses when Apple says the address is unverified', async () => {
       appleProfile = { ...appleProfile, emailVerified: false };
 
-      await callback().expect(401);
+      refusedWith(await callback().expect(302), 'provider_unverified');
 
       expect(users).toHaveLength(0);
     });
 
-    it('401s when Apple released no address', async () => {
+    it('refuses when Apple released no address', async () => {
       appleProfile = { ...appleProfile, email: null };
 
-      await callback().expect(401);
+      refusedWith(await callback().expect(302), 'no_email');
 
       expect(users).toHaveLength(0);
     });

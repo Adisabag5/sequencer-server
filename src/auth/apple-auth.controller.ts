@@ -1,20 +1,26 @@
-import { Controller, Get, Post, Req, Res, UseGuards } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import {
-  ApiConflictResponse,
-  ApiExcludeEndpoint,
-  ApiOperation,
-  ApiTags,
-  ApiUnauthorizedResponse,
-} from '@nestjs/swagger';
+  Controller,
+  Get,
+  Post,
+  Req,
+  Res,
+  UseFilters,
+  UseGuards,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { ApiExcludeEndpoint, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { Public } from './decorators/public.decorator';
 import { AppleAuthGuard } from './guards/apple-auth.guard';
-import { sendRefreshCookie } from './cookies';
+import { sendCallbackRefreshCookie } from './cookies';
 import {
   ExternalIdentityService,
   ExternalProfile,
 } from './external-identity.service';
+import {
+  clientCallbackUrl,
+  OAuthCallbackFilter,
+} from './oauth-callback.filter';
 
 interface AppleCallbackRequest extends Request {
   user: ExternalProfile;
@@ -48,19 +54,15 @@ export class AppleAuthController {
   @Get()
   start(): void {}
 
+  /**
+   * Always a 302 back to the client: to `/auth/callback` on success, and to
+   * `/auth/callback?error=<code>` on every refusal and failure — see
+   * OAuthCallbackFilter.
+   */
   @Public()
   @UseGuards(AppleAuthGuard)
+  @UseFilters(OAuthCallbackFilter)
   @ApiExcludeEndpoint()
-  @ApiUnauthorizedResponse({
-    description:
-      'Apple returned no usable identity, an unconfirmed address, or a token ' +
-      'for a different client.',
-  })
-  @ApiConflictResponse({
-    description:
-      'An account exists for that address and either has not confirmed it, ' +
-      'or has a password and was reached through a private relay address.',
-  })
   @Post('callback')
   async callback(
     @Req() req: AppleCallbackRequest,
@@ -68,15 +70,11 @@ export class AppleAuthController {
   ): Promise<void> {
     const session = await this.externalIdentity.signIn(req.user);
 
-    sendRefreshCookie(req, res, this.config, session);
+    sendCallbackRefreshCookie(req, res, this.config, session);
 
     // Same as Google's: the refresh cookie crosses and nothing else. A token in
     // the URL would land in history, the Referer header and any log between
     // here and the client.
-    res.redirect(`${this.appUrl()}/auth/callback`);
-  }
-
-  private appUrl(): string {
-    return (this.config.get<string>('APP_URL') ?? '').replace(/\/+$/, '');
+    res.redirect(clientCallbackUrl(this.config));
   }
 }

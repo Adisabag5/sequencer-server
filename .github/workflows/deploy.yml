@@ -1,0 +1,251 @@
+# Build the image once, push it to GHCR, then — after Adi clicks approve — have
+# the VPS pull that exact image and restart. The box compiles nothing.
+#
+# Why that shape rather than "ssh in and git pull && up --build":
+#   - What is deployed is identifiable by digest, and the previous image is
+#     still in the registry, so a rollback is a tag change rather than a
+#     rebuild of an older commit.
+#   - A 1-vCPU VPS building a TypeScript project competes with the server it is
+#     about to replace.
+name: Deploy
+
+# Runs only after CI has gone green on main, which is what `workflow_run` is
+# for. The alternative — a `deploy` job inside ci.yml with `needs: check` —
+# would hold the CI run open for however long the approval takes, and mix "did
+# this commit pass?" with "is it live?" in one run.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+# Never cancel a deploy in flight: the half of it that has already run cannot
+# be un-run, and two deploys racing on one box is worse than waiting.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  # Hard-coded lowercase rather than ${{ github.repository }}, which would be
+  # `Adisabag5/sequencer-server` — a container registry rejects an uppercase
+  # letter in a repository name, and the error does not say why.
+  IMAGE: ghcr.io/adisabag5/sequencer-server
+
+jobs:
+  publish:
+    # `types: [completed]` fires on failure and cancellation too, so the
+    # conclusion has to be checked explicitly. Without this line a red CI run
+    # deploys.
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      # Push to GHCR with the run's own GITHUB_TOKEN. No PAT to create, rotate
+      # or leak.
+      packages: write
+
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+      digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      # In a workflow_run context `github.sha` is the tip of the DEFAULT BRANCH,
+      # not the commit that triggered CI — they differ the moment two merges
+      # land close together, and the image would then be tagged with a SHA it
+      # was not built from. The triggering commit is on the event.
+      - id: commit
+        run: echo "sha=${{ github.event.workflow_run.head_sha }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          # Same reason: checkout defaults to the default branch here.
+          ref: ${{ steps.commit.outputs.sha }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          # Two tags on one build: `prod` is what docker-compose.yml follows,
+          # and the SHA tag is what makes a rollback possible — `prod` moves,
+          # so without it there is no name for "the one that worked".
+          tags: |
+            ${{ env.IMAGE }}:prod
+            ${{ env.IMAGE }}:${{ steps.commit.outputs.sha }}
+          # Layer cache in GitHub's own store. pnpm install is the slow layer
+          # and it only changes when the lockfile does.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+
+    # The approval gate. `migrationsRun: true` means every deploy is an
+    # unattended schema change, so this environment has a required reviewer and
+    # the job waits here until Adi clicks. The secrets live on the environment,
+    # not the repository, so nothing else in this repo can reach the box.
+    environment:
+      name: production
+      url: https://${{ vars.DEPLOY_DOMAIN }}
+
+    steps:
+      - name: Load the SSH key
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          # A pinned host key rather than StrictHostKeyChecking=no. Without it
+          # the runner accepts whatever answers on port 22, which is the one
+          # thing an SSH deploy is supposed to be sure about.
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      # The digest is not optional detail here: it is the only name that means
+      # "the image CI built from this commit and that Adi approved". A tag is a
+      # mutable pointer, so `prod` can have moved between the approval and the
+      # pull — two deploys approved out of order is enough — and the box would
+      # then start whatever it points at now, with the job reporting the commit
+      # it meant to ship.
+      - name: Refuse to deploy without a digest
+        if: needs.publish.outputs.digest == ''
+        run: |
+          echo "::error::build-push-action reported no digest; refusing to"
+          echo "::error::deploy by the mutable prod tag instead."
+          exit 1
+
+      - name: Pull the image and restart
+        env:
+          SHA: ${{ needs.publish.outputs.sha }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          IMAGE: ${{ env.IMAGE }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          ssh -i ~/.ssh/id_deploy -o IdentitiesOnly=yes \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            "SHA=$SHA DIGEST=$DIGEST IMAGE=$IMAGE DEPLOY_PATH=$DEPLOY_PATH bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd "$DEPLOY_PATH"
+
+          IMAGE_REF="${IMAGE}@${DIGEST}"
+          REVISION_FILE=.deployed-revision
+
+          # A real lock on the box, not just the workflow's concurrency group.
+          # That group serialises this workflow and knows nothing about a deploy
+          # someone is running by hand, and the whole check below is worthless
+          # if two deploys can read the recorded revision at the same time and
+          # both conclude they are newer.
+          exec 9>.deploy.lock
+          if ! flock -w 600 9; then
+            echo "another deploy holds $DEPLOY_PATH/.deploy.lock" >&2
+            exit 1
+          fi
+
+          git fetch --quiet origin main
+          if ! git cat-file -e "${SHA}^{commit}" 2>/dev/null; then
+            echo "$SHA is not in this checkout after fetching main" >&2
+            exit 1
+          fi
+
+          # Refuse to go backwards. `workflow_run` fires whenever a CI run
+          # finishes, and runs finish out of order: a slow run on an older
+          # commit can land after a newer one is already live, and it would then
+          # roll production back to the older code — with an unattended
+          # `migrationsRun` on the way, so the schema and the code disagree in
+          # whichever direction hurts. Deciding it here, holding the lock and
+          # reading what is actually deployed, is the only place the answer
+          # cannot be stale.
+          LIVE=$(cat "$REVISION_FILE" 2>/dev/null || true)
+          if [ -n "$LIVE" ] && [ "$LIVE" != "$SHA" ] \
+             && git cat-file -e "${LIVE}^{commit}" 2>/dev/null \
+             && git merge-base --is-ancestor "$SHA" "$LIVE"; then
+            echo "refusing: $SHA is an ancestor of the live $LIVE." >&2
+            echo "A newer commit is already deployed. To put this one live" >&2
+            echo "deliberately, see DEPLOY.md, Rolling back." >&2
+            exit 1
+          fi
+
+          # The compose file, the Traefik labels and the migrations that are
+          # about to run all live in the repo, so the checkout has to match the
+          # image being started — otherwise a deploy can start a new image
+          # against last week's compose configuration.
+          # reset --hard leaves untracked and ignored files alone, so .env
+          # survives it.
+          git checkout --quiet main
+          git reset --hard --quiet "$SHA"
+
+          # Pin the digest where compose reads it, rather than passing it for
+          # this one command. Otherwise the next `docker compose up -d` run by
+          # hand on the box falls back to the `prod` tag and can quietly move
+          # the app off the image that was approved — which is exactly what a
+          # rollback has just gone to the trouble of avoiding.
+          touch .env
+          { grep -v '^APP_IMAGE=' .env || true; } > .env.deploy-tmp
+          printf 'APP_IMAGE=%s\n' "$IMAGE_REF" >> .env.deploy-tmp
+          cat .env.deploy-tmp > .env
+          rm -f .env.deploy-tmp
+
+          # Plain `pull`, not `pull app`: it also re-pulls Traefik and MySQL at
+          # their pinned tags, which is a no-op nearly every time and means one
+          # command to remember.
+          docker compose pull
+          docker compose up -d
+
+          # Prove it, rather than assume it. `up -d` is a no-op when compose
+          # thinks nothing changed, and the digest is the one thing worth being
+          # sure about after all of the above.
+          CONTAINER=$(docker compose ps -q app)
+          if [ -z "$CONTAINER" ]; then
+            echo "no app container is running after up -d" >&2
+            exit 1
+          fi
+
+          RUNNING=$(docker inspect -f '{{.Image}}' "$CONTAINER")
+          if ! docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' \
+               "$RUNNING" | grep -Fqx "$IMAGE_REF"; then
+            echo "the running container is not $IMAGE_REF" >&2
+            docker image inspect -f '{{json .RepoDigests}}' "$RUNNING" >&2
+            exit 1
+          fi
+
+          # Only now, and only on this path: the file is the record of what is
+          # actually live, which is what the next deploy compares against.
+          printf '%s\n' "$SHA" > "$REVISION_FILE"
+
+          echo "deployed $SHA as $IMAGE_REF"
+
+          # Dangling layers only; tagged images stay. The registry is where
+          # rollback images come from, not this disk.
+          docker image prune -f
+          REMOTE
+
+      - name: Wait for the server to answer
+        run: |
+          url="https://${{ vars.DEPLOY_DOMAIN }}/api/health"
+
+          # The container restarts and MySQL may still be coming up, so a single
+          # curl right after `up -d` proves nothing either way. Poll, and fail
+          # the job if it never answers: a green deploy has to mean a server
+          # that works, or the badge is worse than no badge.
+          for attempt in $(seq 1 24); do
+            body=$(curl -fsS --max-time 5 "$url" || true)
+            if [ "${body:-}" != "${body#*\"status\":\"ok\"}" ]; then
+              echo "healthy after ${attempt} attempt(s): $body"
+              exit 0
+            fi
+            echo "attempt ${attempt}: not healthy yet"
+            sleep 5
+          done
+
+          echo "::error::$url never returned a healthy response. The previous"
+          echo "::error::image is still in GHCR — see DEPLOY.md, Rolling back."
+          exit 1

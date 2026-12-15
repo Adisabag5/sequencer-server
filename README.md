@@ -105,8 +105,11 @@ See **[`DEPLOY.md`](./DEPLOY.md)** — a single-origin Hostinger VPS, where this
 serves both the API and the built frontend.
 
 Two ways to run it there, both in that runbook: Node under pm2, or the `Dockerfile` and
-`docker-compose.yml` in this repo — `docker compose up -d --build` brings up the API and
-MySQL together.
+`docker-compose.yml` in this repo — `docker compose pull && docker compose up -d` brings up
+the API and MySQL together.
+
+Deploys are automated: a merge to `main` has CI build the image, push it to GHCR and, after
+an approval click, the VPS pulls it. The server is never built on the box.
 
 ## Working on it
 

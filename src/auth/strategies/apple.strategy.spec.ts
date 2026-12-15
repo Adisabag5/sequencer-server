@@ -109,34 +109,39 @@ describe('AppleStrategy', () => {
     });
   });
 
-  describe('private relay addresses', () => {
-    it('flags is_private_email', () => {
+  describe('whether Apple hosts the address', () => {
+    it.each(['adi@icloud.com', 'adi@me.com', 'adi@MAC.com'])(
+      'says yes for %s, an address Apple hosts',
+      (email) => {
+        expect(
+          validate({ email, email_verified: 'true' }).emailHostedByProvider,
+        ).toBe(true);
+      },
+    );
+
+    it('says no for a private relay address, whatever the claims say', () => {
+      // The relay is not the person's own address, so it proves nothing about
+      // who owns an account that happens to sit on it.
       const result = validate({
-        email: 'abc123@privaterelay.appleid.com',
+        email: `abc123${APPLE_PRIVATE_RELAY_DOMAIN}`,
         is_private_email: 'true',
         email_verified: 'true',
       });
 
-      expect(result.emailIsProxied).toBe(true);
+      expect(result.emailHostedByProvider).toBe(false);
     });
 
-    it('flags the relay domain even if the claim is missing', () => {
-      // Belt and braces: the domain is the ground truth, the claim is a hint.
-      const result = validate({
-        email: `abc123${APPLE_PRIVATE_RELAY_DOMAIN}`,
-        email_verified: 'true',
-      });
-
-      expect(result.emailIsProxied).toBe(true);
-    });
-
-    it('does not flag a real address', () => {
+    it('says no for an address Apple merely confirmed once', () => {
       const result = validate({
         email: 'adi@example.com',
         email_verified: 'true',
       });
 
-      expect(result.emailIsProxied).toBe(false);
+      expect(result.emailHostedByProvider).toBe(false);
+    });
+
+    it('says no when there is no address at all', () => {
+      expect(validate({}).emailHostedByProvider).toBe(false);
     });
   });
 
@@ -261,7 +266,7 @@ describe('AppleStrategy', () => {
       providerUserId: 'apple-sub-123',
       email: 'adi@example.com',
       emailVerified: true,
-      emailIsProxied: false,
+      emailHostedByProvider: false,
       displayName: null,
     });
   });

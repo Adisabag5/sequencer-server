@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  BeforeApplicationShutdown,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, IsNull, Repository } from 'typeorm';
@@ -12,6 +17,7 @@ import {
   VERIFICATION_TOKEN_TTL_MS,
 } from '../config/verification';
 import { API_VERSIONED_PREFIX } from '../config/api-prefix';
+import { sameAddress } from './email-address';
 
 /**
  * One message for every way a token can fail, so the response carries no
@@ -33,8 +39,20 @@ export const INVALID_TOKEN =
  * explicit call — it only makes the proof available to whatever needs it.
  */
 @Injectable()
-export class EmailVerificationService {
+export class EmailVerificationService implements BeforeApplicationShutdown {
   private readonly logger = new Logger(EmailVerificationService.name);
+
+  /**
+   * Deliveries that were started but deliberately not waited for.
+   *
+   * Tracked rather than simply dropped, for two reasons: the process must
+   * not exit with a link half-sent, and a test has to be able to wait for
+   * work a request is specified not to wait for.
+   */
+  private readonly inFlight = new Set<Promise<void>>();
+
+  /** Set once shutdown starts, after which nothing new is accepted. */
+  private draining = false;
 
   constructor(
     @InjectRepository(EmailVerificationToken)
@@ -97,8 +115,18 @@ export class EmailVerificationService {
 
       if (claimed.affected !== 1) throw new BadRequestException(INVALID_TOKEN);
 
+      // `SELECT ... FOR UPDATE`, because the next three statements are a read
+      // of the address followed by a write that trusts it, and something else
+      // may change the address in between: `PATCH /user/:id` sets a new email
+      // and clears `email_verified_at` in its own transaction. Unlocked, the
+      // interleaving is read old address -> admin commits new address ->
+      // confirm, and the account ends up marked verified for an address nobody
+      // proved, which is the whole bypass this check exists to close. The lock
+      // makes the admin's UPDATE wait, so it either lands before the read (and
+      // the comparison below refuses) or after the write (and clears it again).
       const user = await manager.findOne(User, {
         where: { id: stored.userId },
+        lock: { mode: 'pessimistic_write' },
       });
 
       // The address the link was mailed to must still be the account's. If it
@@ -127,15 +155,89 @@ export class EmailVerificationService {
    * genuinely pending. An honest "no account with that address" would turn a
    * public, unauthenticated route into a list of who has registered here.
    */
-  async resendTo(email: string): Promise<{ message: string }> {
-    const user = await this.userService.findByEmail(email);
-
-    if (user && user.emailVerifiedAt === null) await this.sendTo(user);
+  resendTo(email: string): { message: string } {
+    // Nothing about the address is awaited, and that is the point.
+    //
+    // Identical response *bodies* were not enough: only a pending account did
+    // a token write and an HTTP round trip to the mail provider, so the
+    // response took visibly longer for one, and the route answered "does this
+    // address have an unconfirmed account here?" in its timing instead of its
+    // text. Queuing unconditionally and deciding eligibility in the background
+    // leaves nothing for the clock to read.
+    //
+    // The strict rate limit is what keeps the queue bounded — ten of these a
+    // minute per IP, which is also why this needs no worker or backing store.
+    this.queue(() => this.deliverResend(email));
 
     return {
       message:
         'If that address needs confirming, a new link is on its way to it.',
     };
+  }
+
+  /** Resolves once every queued delivery has finished. */
+  async settled(): Promise<void> {
+    while (this.inFlight.size > 0) await Promise.all([...this.inFlight]);
+  }
+
+  /**
+   * `beforeApplicationShutdown`, not `onApplicationShutdown`.
+   *
+   * Both run during `app.close()`, but TypeORM destroys the connection pool in
+   * `onApplicationShutdown` too, and nothing orders two providers inside one
+   * phase. Draining there is a race with the pool being torn down underneath
+   * it: an accepted delivery still has a token row to write, and it would lose
+   * its connection mid-write — the one outcome the queue is tracked to avoid.
+   * The earlier phase has the pool guaranteed open.
+   *
+   * The flag goes up first because this phase runs while the HTTP server is
+   * still listening: a `resend-verification` arriving mid-drain would otherwise
+   * queue work that nothing is left to wait for. It is dropped instead, which
+   * costs that caller a link they can ask for again, and the response is
+   * unchanged either way — the route is specified to answer without waiting,
+   * so there is nothing for the clock to read here either.
+   */
+  async beforeApplicationShutdown(): Promise<void> {
+    this.draining = true;
+    await this.settled();
+  }
+
+  /**
+   * The eligibility check, moved off the request. An unknown address and an
+   * already-confirmed one are both "nothing to do", and nobody is waiting to
+   * hear which.
+   */
+  private async deliverResend(email: string): Promise<void> {
+    const user = await this.userService.findByEmail(email);
+
+    if (user && user.emailVerifiedAt === null) await this.sendTo(user);
+  }
+
+  /**
+   * Starts a background delivery and keeps hold of it.
+   *
+   * It must never reject: an unhandled rejection takes the process down in
+   * Node, and the request it belongs to has already been answered, so there is
+   * nobody left to tell. `sendTo` swallows its own failures; this catches the
+   * lookup's.
+   */
+  private queue(work: () => Promise<void>): void {
+    if (this.draining) {
+      this.logger.warn(
+        'Dropped a queued verification mail: the process is shutting down',
+      );
+      return;
+    }
+
+    const tracked = work().catch((error: unknown) => {
+      this.logger.error(
+        'A queued verification mail could not be delivered',
+        error instanceof Error ? error.stack : String(error),
+      );
+    });
+
+    this.inFlight.add(tracked);
+    void tracked.finally(() => this.inFlight.delete(tracked));
   }
 
   private async issue(user: User): Promise<string> {
@@ -191,14 +293,4 @@ export class EmailVerificationService {
   private hash(token: string): string {
     return createHash('sha256').update(token).digest('hex');
   }
-}
-
-/**
- * Addresses compare case-insensitively on the domain and, in practice, on the
- * local part too: every provider worth naming treats them that way, and the
- * alternative here is refusing a link because a confirmation arrived for
- * `Adi@Example.com`.
- */
-function sameAddress(a: string, b: string): boolean {
-  return a.toLowerCase() === b.toLowerCase();
 }
